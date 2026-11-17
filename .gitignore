@@ -10,3 +10,8 @@ downloads/
 *.png
 graphify-out/
 
+# Error incident JSON files & Auto-Heal backups
+logs/errors/*.json
+!logs/errors/.gitkeep
+*.autoheal_bak
+

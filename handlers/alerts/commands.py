@@ -1,9 +1,11 @@
 import os
 import time
+import asyncio
 import logging
 from datetime import datetime
 import pytz
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TimedOut, NetworkError
 from telegram.ext import ContextTypes
 
 from database import (
@@ -195,6 +197,7 @@ async def map_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     sub = await get_user_subscription(user_id)
 
     status_msg = await update.message.reply_text("⏳ Малюю актуальну карту повітряних тривог України...")
+    map_path = None
     try:
         alerts_data, threats_data = await fetch_neptun_data(force=True)
         map_path, caption = await generate_alerts_map_image(alerts_data, threats_data, sub)
@@ -210,17 +213,26 @@ async def map_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         chat_id = update.effective_chat.id
         sent_photo = None
-        with open(map_path, "rb") as photo_file:
-            sent_photo = await context.bot.send_photo(
-                chat_id=chat_id,
-                photo=photo_file,
-                caption=caption,
-                reply_markup=inline_kb,
-                parse_mode="Markdown"
-            )
+        for attempt in range(2):
+            try:
+                with open(map_path, "rb") as photo_file:
+                    sent_photo = await context.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=photo_file,
+                        caption=caption,
+                        reply_markup=inline_kb,
+                        parse_mode="Markdown",
+                        write_timeout=60.0,
+                        read_timeout=60.0,
+                    )
+                break
+            except (TimedOut, NetworkError) as net_err:
+                if attempt == 0:
+                    logger.warning(f"map_command send_photo attempt 1 failed ({net_err}), retrying...")
+                    await asyncio.sleep(1.5)
+                else:
+                    raise
 
-        if os.path.exists(map_path):
-            os.remove(map_path)
         try:
             await status_msg.delete()
         except Exception:
@@ -237,7 +249,16 @@ async def map_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     except Exception as e:
         logger.error(f"Error generating map: {e}")
-        await status_msg.edit_text(f"❌ Не вдалося створити карту: `{e}`", parse_mode="Markdown")
+        try:
+            await status_msg.edit_text(f"❌ Не вдалося створити карту: `{e}`", parse_mode="Markdown")
+        except Exception:
+            pass
+    finally:
+        if map_path and os.path.exists(map_path):
+            try:
+                os.remove(map_path)
+            except Exception:
+                pass
 
 
 async def handle_manual_alert_refresh(query, user_id: int) -> None:

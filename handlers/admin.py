@@ -405,3 +405,24 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     await asyncio.sleep(1)
     os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+async def bugs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Виводить список невирішених багів та дозволяє запустити Auto-Heal для адміністратора."""
+    user_id = update.effective_user.id
+    if not await is_admin(user_id, ADMIN_ID):
+        await update.message.reply_text("У вас немає прав для цієї команди 🚫")
+        return
+
+    await delete_user_command_message(update)
+    from error_tracker import format_error_summary, get_unresolved_errors
+    summary = format_error_summary()
+    errors = get_unresolved_errors()
+
+    buttons = []
+    if errors:
+        buttons.append([InlineKeyboardButton("🩺 Автопочинка всіх (Auto-Heal)", callback_data="heal_all_bugs")])
+    buttons.append([InlineKeyboardButton("❌ Закрити", callback_data="close_menu")])
+
+    kb = InlineKeyboardMarkup(buttons)
+    await update.effective_message.reply_text(summary, reply_markup=kb, parse_mode="Markdown")

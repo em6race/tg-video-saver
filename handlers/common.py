@@ -1,8 +1,9 @@
 import os
+import html
 import time
 import logging
 import traceback
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from telegram.error import Conflict, NetworkError, TimedOut
 from dotenv import load_dotenv
@@ -145,12 +146,54 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     tb_list = traceback.format_exception(None, err, err.__traceback__)
     tb_string = "".join(tb_list)
 
+    # Запис помилки у сховище logs/errors/ та автозапуск Auto-Heal
+    err_record = None
+    try:
+        from error_tracker import record_error
+        err_record = record_error(err, update=update, context=context)
+    except Exception as record_exc:
+        logger.warning(f"Could not record error to error_tracker: {record_exc}")
+
     if ADMIN_ID:
+        err_meta = ""
+        kb = None
+        if err_record:
+            err_id = err_record["id"]
+            err_meta = (
+                f"• <b>ID багу:</b> <code>#{err_id}</code>\n"
+                f"• <b>Файл багу:</b> <code>logs/errors/{err_id}.json</code>\n"
+            )
+            if err_record.get("occurrences", 1) > 1:
+                err_meta += f"• <b>Повторів:</b> <code>{err_record['occurrences']}</code>\n"
+            err_meta += "\n"
+
+            auto_heal_on = os.environ.get("AUTO_HEAL", "true").lower() in ("true", "1", "yes")
+            if auto_heal_on:
+                err_meta += "🩺 <i>Auto-Heal запущено у фоні... Зачекайте результату діагностики.</i>\n\n"
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Закрити", callback_data="close_menu")]])
+            else:
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🩺 Виправити (Auto-Heal)", callback_data=f"heal_bug:{err_id}")],
+                    [InlineKeyboardButton("❌ Закрити", callback_data="close_menu")],
+                ])
+
         try:
             message = (
-                f"🚨 **Увага! У боті виникла необроблена помилка:**\n\n"
-                f"```python\n{tb_string[-1500:]}\n```"
+                "🚨 <b>Увага! У боті виникла необроблена помилка:</b>\n\n"
+                f"{err_meta}"
+                f"<pre><code class=\"language-python\">{html.escape(tb_string[-1500:])}</code></pre>"
             )
-            await context.bot.send_message(chat_id=int(ADMIN_ID), text=message, parse_mode="Markdown")
-        except Exception as e:
-            logger.warning(f"Could not send error notification to admin: {e}")
+            await context.bot.send_message(
+                chat_id=int(ADMIN_ID),
+                text=message,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception:
+            try:
+                await context.bot.send_message(
+                    chat_id=int(ADMIN_ID),
+                    text=f"🚨 Увага! У боті виникла необроблена помилка:\n\n{tb_string[-3000:]}",
+                )
+            except Exception as e:
+                logger.warning(f"Could not send error notification to admin: {e}")

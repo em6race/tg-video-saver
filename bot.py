@@ -27,6 +27,7 @@ from handlers.admin import (
     clear_invites_command,
     users_command,
     restart_command,
+    bugs_command,
 )
 from handlers.alerts import (
     alerts_command,
@@ -80,6 +81,7 @@ async def post_init(application: Application) -> None:
         BotCommand("invites", "Список активних запрошень (адмін)"),
         BotCommand("clear_invites", "Анулювати невикористані інвайти (адмін)"),
         BotCommand("users", "Список користувачів (для адміна)"),
+        BotCommand("bugs", "Список та автопочинка багів (адмін)"),
         BotCommand("restart", "Оновити з GitHub та перезапустити (адмін)"),
     ])
     await application.bot.set_my_commands(commands)
@@ -135,6 +137,7 @@ def main() -> None:
     application.add_handler(CommandHandler("users", users_command))
     application.add_handler(CommandHandler("myid", myid_command))
     application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("bugs", bugs_command))
     application.add_handler(CommandHandler("restart", restart_command))
 
     # Реєстрація команд тривог (тільки якщо ENABLE_ALERTS_PLUGIN=true)

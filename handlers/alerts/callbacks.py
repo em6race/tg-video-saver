@@ -1,8 +1,11 @@
 import os
+import sys
 import time
 import logging
 import asyncio
+import subprocess
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TimedOut, NetworkError
 from telegram.ext import ContextTypes
 
 from database import (
@@ -75,6 +78,56 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     choice = query.data or ""
+
+    # --- ОБРОБКА AUTO-HEAL (ДЛЯ АДМІНА) ---
+    if choice.startswith("heal_bug:") or choice == "heal_all_bugs":
+        user_id = query.from_user.id
+        if not await is_admin(user_id, ADMIN_ID):
+            await query.answer("У вас немає прав для цієї дії 🚫", show_alert=True)
+            return
+
+        from error_tracker import BASE_DIR
+        auto_heal_script = os.path.join(BASE_DIR, "auto_heal.py")
+        if not os.path.exists(auto_heal_script):
+            await query.answer("❌ Скрипт auto_heal.py не знайдено!", show_alert=True)
+            return
+
+        if choice == "heal_all_bugs":
+            await query.answer("🩺 Запускаю Auto-Heal для всіх багів...")
+            subprocess.Popen(
+                [sys.executable, auto_heal_script],
+                cwd=BASE_DIR,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True if os.name != "nt" else False,
+            )
+            try:
+                await query.edit_message_text(
+                    "🩺 <b>Auto-Heal запущено для всіх невирішених багів!</b>\n"
+                    "<i>Результат діагностики та фіксу надійде окремим сповіщенням.</i>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        else:
+            err_id = choice.split(":", 1)[1]
+            await query.answer("🩺 Запускаю Auto-Heal...")
+            subprocess.Popen(
+                [sys.executable, auto_heal_script, "--id", err_id],
+                cwd=BASE_DIR,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True if os.name != "nt" else False,
+            )
+            try:
+                await query.edit_message_text(
+                    f"🩺 <b>Auto-Heal запущено для <code>#{err_id}</code>!</b>\n"
+                    "<i>Результат діагностики та фіксу надійде окремим сповіщенням.</i>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return
 
     # --- ОБРОБКА КОНСТРУКТОРА ТА СПИСКУ ІНВАЙТІВ (ДЛЯ АДМІНА) ---
     if choice.startswith("inv_"):
@@ -467,12 +520,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         time_since = now - last_refresh
         if time_since < ALERT_REFRESH_COOLDOWN:
             remaining = int(ALERT_REFRESH_COOLDOWN - time_since) + 1
-            await query.answer(f"⏳ Зачекайте {remaining} сек перед оновленням карти!", show_alert=False)
+            try:
+                await query.answer(f"⏳ Зачекайте {remaining} сек перед оновленням карти!", show_alert=False)
+            except Exception:
+                pass
             return
 
         _user_last_manual_refresh[user_id] = now
+        try:
+            await query.answer("Оновлюю карту...")
+        except Exception:
+            pass
+
         sub = await get_user_subscription(user_id)
-        await query.answer("Оновлюю карту...")
+        map_path = None
         try:
             alerts_data, threats_data = await fetch_neptun_data(force=True)
             map_path, caption = await generate_alerts_map_image(alerts_data, threats_data, sub)
@@ -488,15 +549,24 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
             old_msg = query.message
             sent_photo = None
-            with open(map_path, "rb") as photo_file:
-                sent_photo = await old_msg.reply_photo(
-                    photo=photo_file,
-                    caption=caption,
-                    reply_markup=inline_kb,
-                    parse_mode="Markdown"
-                )
-            if os.path.exists(map_path):
-                os.remove(map_path)
+            for attempt in range(2):
+                try:
+                    with open(map_path, "rb") as photo_file:
+                        sent_photo = await old_msg.reply_photo(
+                            photo=photo_file,
+                            caption=caption,
+                            reply_markup=inline_kb,
+                            parse_mode="Markdown",
+                            write_timeout=60.0,
+                            read_timeout=60.0,
+                        )
+                    break
+                except (TimedOut, NetworkError) as net_err:
+                    if attempt == 0:
+                        logger.warning(f"Map upload attempt 1 timed out/failed ({net_err}), retrying...")
+                        await asyncio.sleep(1.5)
+                    else:
+                        raise
 
             if sent_photo:
                 await replace_active_alert_message(
@@ -509,7 +579,26 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 )
         except Exception as e:
             logger.error(f"Error refreshing map: {e}")
-            await query.message.reply_text(f"❌ Не вдалося оновити карту: `{e}`")
+            try:
+                err_msg = await query.message.reply_text(
+                    f"❌ Не вдалося оновити карту: `{e}`",
+                    parse_mode="Markdown"
+                )
+                async def _auto_del(msg):
+                    await asyncio.sleep(6)
+                    try:
+                        await msg.delete()
+                    except Exception:
+                        pass
+                asyncio.create_task(_auto_del(err_msg))
+            except Exception:
+                pass
+        finally:
+            if map_path and os.path.exists(map_path):
+                try:
+                    os.remove(map_path)
+                except Exception:
+                    pass
         return
 
     elif choice == "alerts_on":
