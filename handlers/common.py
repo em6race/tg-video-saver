@@ -1,7 +1,10 @@
 import os
+import sys
 import html
 import time
+import asyncio
 import logging
+import subprocess
 import traceback
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
@@ -22,6 +25,22 @@ def is_media_plugin_enabled() -> bool:
 def is_alerts_plugin_enabled() -> bool:
     """Перевіряє, чи увімкнено плагін моніторингу повітряних тривог у .env."""
     return os.getenv("ENABLE_ALERTS_PLUGIN", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def upgrade_media_dependencies() -> None:
+    """Upgrades yt-dlp and yt-dlp-ejs when the media plugin is enabled."""
+    if not is_media_plugin_enabled():
+        return
+    try:
+        await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-m", "pip", "install", "-q", "-U", "yt-dlp[default]", "yt-dlp-ejs"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except Exception as pip_err:
+        logger.warning(f"Failed to upgrade yt-dlp packages: {pip_err}")
 
 async def check_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Перевіряє, чи має користувач доступ до бота (приватний режим)."""

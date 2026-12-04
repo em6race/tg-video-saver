@@ -1,4 +1,5 @@
 import os
+import html
 import time
 import logging
 import asyncio
@@ -8,13 +9,69 @@ from PIL import Image
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import ContextTypes
 
-from services.downloader import download_video, download_audio
+from services.downloader import (
+    download_video,
+    download_audio,
+    FileTooLargeError,
+    YouTubeCookiesExpiredError,
+)
 from services.tiktok_api import fetch_tiktok_data
 from services.spotify_api import get_spotify_track_info
 from database import get_cached_file_id, set_cached_file_id
 from handlers.common import check_access
 
 logger = logging.getLogger(__name__)
+
+_last_cookie_alert_ts = 0.0
+_COOKIE_ALERT_COOLDOWN_SEC = 6 * 3600
+
+
+async def _notify_admin_cookies_expired(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Notifies ADMIN_ID in Telegram (at most once per 6h) when YouTube cookies expire."""
+    global _last_cookie_alert_ts
+    now = time.time()
+    if now - _last_cookie_alert_ts < _COOKIE_ALERT_COOLDOWN_SEC:
+        return
+    admin_id = os.getenv("ADMIN_ID")
+    if not admin_id:
+        return
+    _last_cookie_alert_ts = now
+    try:
+        await context.bot.send_message(
+            chat_id=int(admin_id),
+            text=(
+                "⚠️ <b>Сесія YouTube (<code>cookies.txt</code>) закінчилася або Google її скинув.</b>\n\n"
+                "Завантаження з YouTube тимчасово заблоковано перевіркою на бота. "
+                "Будь ласка, експортуйте свіжий <code>cookies.txt</code> з браузера та передайте розробнику."
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as notify_err:
+        logger.warning(f"Failed to notify admin about expired YouTube cookies: {notify_err}")
+
+
+async def _handle_media_error(target_message, context: ContextTypes.DEFAULT_TYPE, exc: Exception, media_label: str) -> None:
+    """Sends a clean, user-friendly error message and notifies admin if YouTube cookies expired."""
+    if isinstance(exc, FileTooLargeError):
+        logger.info(f"{media_label} skipped due to Telegram 50 MB limit: {exc}")
+        await target_message.reply_text(str(exc))
+        return
+
+    if isinstance(exc, YouTubeCookiesExpiredError):
+        logger.warning(f"YouTube cookies expired during {media_label} download: {exc}")
+        await _notify_admin_cookies_expired(context)
+        await target_message.reply_text(
+            "⚠️ Сесія YouTube тимчасово скинулась — адміністратор вже отримав сповіщення для оновлення доступу."
+        )
+        return
+
+    logger.error(f"Error in {media_label}: {exc}")
+    safe_err = html.escape(str(exc))
+    await target_message.reply_text(
+        f"❌ Сталася помилка при завантаженні {media_label}.\n\n"
+        f"Деталі помилки (перешліть розробнику):\n<code>{safe_err}</code>",
+        parse_mode="HTML",
+    )
 
 async def send_typing_action(chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
     from telegram.constants import ChatAction
@@ -77,6 +134,8 @@ async def process_audio(target_message, context, url):
         except Exception as e:
             logger.warning(f"Failed to use cached audio for {url}, redownloading: {e}")
 
+    file_path = None
+    thumb_path = None
     try:
         if "spotify" in url:
             track_info = await get_spotify_track_info(url)
@@ -96,7 +155,6 @@ async def process_audio(target_message, context, url):
 
         file_path = audio_result["file_path"]
 
-        thumb_path = None
         if track_info.get("thumbnail_url"):
             thumb_path = f"downloads/thumb_{int(time.time())}.jpg"
             try:
@@ -129,14 +187,19 @@ async def process_audio(target_message, context, url):
                 if thumb_file:
                     thumb_file.close()
 
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        if thumb_path and os.path.exists(thumb_path):
-            os.remove(thumb_path)
-
     except Exception as e:
-        logger.error(f"Error in process_audio: {e}")
-        await target_message.reply_text(f"❌ Сталася помилка при завантаженні аудіо.\n\nДеталі помилки (перешліть розробнику):\n`{str(e)}`", parse_mode="Markdown")
+        await _handle_media_error(target_message, context, e, "аудіо")
+    finally:
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
+        if thumb_path and os.path.exists(thumb_path):
+            try:
+                os.remove(thumb_path)
+            except Exception:
+                pass
 
 async def process_video(target_message, context, url):
     cached_id = await get_cached_file_id(url, "video")
@@ -148,6 +211,7 @@ async def process_video(target_message, context, url):
         except Exception as e:
             logger.warning(f"Failed to use cached video for {url}, redownloading: {e}")
 
+    file_path = None
     try:
         file_path = await download_video(url)
         with open(file_path, 'rb') as video_file:
@@ -171,11 +235,14 @@ async def process_video(target_message, context, url):
                 )
                 if msg and msg.document:
                     await set_cached_file_id(url, "video", msg.document.file_id)
-        if os.path.exists(file_path):
-            os.remove(file_path)
     except Exception as e:
-        logger.error(f"Error in process_video: {e}")
-        await target_message.reply_text(f"❌ Сталася помилка при завантаженні відео.\n\nДеталі помилки (перешліть розробнику):\n`{str(e)}`", parse_mode="Markdown")
+        await _handle_media_error(target_message, context, e, "відео")
+    finally:
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_access(update, context):
@@ -327,5 +394,4 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 pass
 
     except Exception as e:
-        logger.error(f"Error handling URL: {e}")
-        await update.message.reply_text(f"❌ Сталася помилка при завантаженні відео.\n\nДеталі помилки (перешліть розробнику):\n`{str(e)}`", parse_mode="Markdown")
+        await _handle_media_error(update.message, context, e, "медіа")

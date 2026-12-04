@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import logging
@@ -744,7 +745,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.edit_message_text(text="❌ Помилка: не вдалося знайти оригінальне посилання. Відправте його ще раз.")
             return
 
-        url = query.message.reply_to_message.text
+        raw_msg_text = query.message.reply_to_message.text.strip()
+        url_match = re.search(r"https?://[^\s]+", raw_msg_text)
+        url = url_match.group(0) if url_match else raw_msg_text
         await query.edit_message_text(text="⏳ Завантажую, зачекайте...")
         typing_task = asyncio.create_task(send_typing_action(query.message.chat_id, context))
         try:

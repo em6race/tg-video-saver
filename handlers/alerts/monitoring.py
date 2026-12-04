@@ -26,7 +26,7 @@ from neptun_alerts import (
     make_threat_signature,
 )
 from keyboards import get_alert_inline_keyboard
-from handlers.common import is_media_plugin_enabled
+from handlers.common import upgrade_media_dependencies
 from handlers.alerts.state import (
     _user_last_alert_state,
     _user_last_threat_signature,
@@ -559,6 +559,8 @@ async def auto_update(application) -> None:
                 subprocess.run(["git", "pull", "origin", "main"], check=True)
             except Exception as e:
                 logger.error(f"Git pull failed: {e}")
+
+            await upgrade_media_dependencies()
 
             if notice_msg:
                 try:

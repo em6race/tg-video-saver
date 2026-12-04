@@ -25,6 +25,7 @@ from handlers.common import (
     delete_user_command_message,
     is_media_plugin_enabled,
     is_alerts_plugin_enabled,
+    upgrade_media_dependencies,
 )
 from keyboards import get_main_reply_keyboard
 
@@ -371,6 +372,8 @@ async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             pull_success = True
         except Exception as reset_err:
             git_output = f"Помилка pull: {err_detail}\nПомилка reset: {reset_err}"
+
+    await upgrade_media_dependencies()
 
     if pull_success:
         try:
