@@ -1,9 +1,11 @@
 import os
 import re
 import glob
+import time
 import uuid
 import shutil
 import asyncio
+import threading
 from yt_dlp import YoutubeDL
 
 DOWNLOADS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "downloads"))
@@ -12,6 +14,11 @@ COOKIES_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "co
 # Telegram Cloud Bot API enforces a 50 MB upload cap for bots
 TELEGRAM_TARGET_BYTES = 47 * 1024 * 1024
 TELEGRAM_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+_PROBE_CACHE: dict[str, tuple[float, dict]] = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE_TTL = 120.0
+_PROBE_CACHE_MAX = 50
 
 # Ensure downloads directory exists
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
@@ -112,6 +119,7 @@ def _base_ydl_opts(output_template: str = None, target: str = "", extra_extracto
         'quiet': True,
         'no_warnings': True,
         'noplaylist': True,
+        'playlist_items': '1',
         'remote_components': ['ejs:github'],
         'postprocessor_args': ['-threads', '1'],
         'concurrent_fragment_downloads': 10,
@@ -216,14 +224,93 @@ def _select_video_format_under_limit(info: dict, max_bytes: int) -> tuple[str | 
     return best[1], min_size, False
 
 
-def _probe_and_download_video(url: str, output_template: str, file_id: str, extra_extractor_args: dict = None) -> str:
-    """Probes video formats, selects <= 50 MB stream, downloads and verifies size."""
-    probe_opts = _base_ydl_opts(target=url, extra_extractor_args=extra_extractor_args)
-    with YoutubeDL(probe_opts) as ydl_probe:
-        info = ydl_probe.extract_info(url, download=False)
+def _get_cached_probe(url: str) -> dict | None:
+    now = time.time()
+    with _PROBE_CACHE_LOCK:
+        entry = _PROBE_CACHE.get(url)
+        if not entry:
+            return None
+        ts, info = entry
+        if now - ts > _PROBE_CACHE_TTL:
+            _PROBE_CACHE.pop(url, None)
+            return None
+        return info
 
-    if 'entries' in info and info['entries']:
+
+def _set_cached_probe(url: str, info: dict) -> None:
+    now = time.time()
+    with _PROBE_CACHE_LOCK:
+        expired = [k for k, (ts, _) in _PROBE_CACHE.items() if now - ts > _PROBE_CACHE_TTL]
+        for k in expired:
+            _PROBE_CACHE.pop(k, None)
+        while len(_PROBE_CACHE) >= _PROBE_CACHE_MAX:
+            oldest_key = next(iter(_PROBE_CACHE))
+            _PROBE_CACHE.pop(oldest_key, None)
+        _PROBE_CACHE[url] = (now, info)
+
+
+def _clear_cached_probe(url: str) -> None:
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.pop(url, None)
+
+
+def _probe_video_info_sync(url: str, use_cache: bool = True) -> dict:
+    """Extracts metadata/formats cleanly with cookie error detection and mweb/web fallback."""
+    if use_cache:
+        cached = _get_cached_probe(url)
+        if cached is not None:
+            return cached
+
+    is_yt = _is_youtube_target(url)
+    try:
+        with YoutubeDL(_base_ydl_opts(target=url)) as ydl_probe:
+            info = ydl_probe.extract_info(url, download=False)
+    except Exception as primary_err:
+        if _is_cookie_auth_error(primary_err):
+            raise YouTubeCookiesExpiredError("Сесія YouTube (cookies.txt) застаріла.") from primary_err
+        if not is_yt:
+            raise
+        print(f"[DEBUG] Primary probe failed ({primary_err}), retrying with mweb/web fallback...")
+        try:
+            fb_opts = _base_ydl_opts(target=url, extra_extractor_args={'youtube': {'player_client': ['mweb', 'web']}})
+            with YoutubeDL(fb_opts) as ydl_fb:
+                info = ydl_fb.extract_info(url, download=False)
+        except Exception as fb_err:
+            if _is_cookie_auth_error(fb_err):
+                raise YouTubeCookiesExpiredError("Сесія YouTube (cookies.txt) застаріла.") from fb_err
+            raise
+
+    if isinstance(info, dict) and 'entries' in info and info['entries']:
         info = info['entries'][0]
+
+    if use_cache and isinstance(info, dict):
+        _set_cached_probe(url, info)
+    return info
+
+
+async def probe_video_info(url: str) -> dict:
+    """Extracts video metadata (including duration and formats) without downloading."""
+    return await asyncio.to_thread(_probe_video_info_sync, url, True)
+
+
+def _probe_and_download_video(
+    url: str,
+    output_template: str,
+    file_id: str,
+    extra_extractor_args: dict = None,
+    prefetched_info: dict = None,
+) -> str:
+    """Probes video formats, selects <= 50 MB stream, downloads and verifies size."""
+    info = prefetched_info
+    if info is None:
+        if extra_extractor_args is None:
+            info = _probe_video_info_sync(url, use_cache=True)
+        else:
+            probe_opts = _base_ydl_opts(target=url, extra_extractor_args=extra_extractor_args)
+            with YoutubeDL(probe_opts) as ydl_probe:
+                info = ydl_probe.extract_info(url, download=False)
+            if isinstance(info, dict) and 'entries' in info and info['entries']:
+                info = info['entries'][0]
 
     fmt_spec, min_size, too_large = _select_video_format_under_limit(info, TELEGRAM_TARGET_BYTES)
     if too_large:
@@ -257,14 +344,15 @@ def _probe_and_download_video(url: str, output_template: str, file_id: str, extr
     return filename
 
 
-def _download_video_sync(url: str) -> str:
+def _download_video_sync(url: str, prefetched_info: dict = None) -> str:
     file_id = str(uuid.uuid4())
     output_template = os.path.join(DOWNLOADS_DIR, f"{file_id}.%(ext)s")
     is_yt = _is_youtube_target(url)
+    initial_info = prefetched_info if prefetched_info is not None else _get_cached_probe(url)
 
     try:
         try:
-            return _probe_and_download_video(url, output_template, file_id)
+            return _probe_and_download_video(url, output_template, file_id, prefetched_info=initial_info)
         except (FileTooLargeError, YouTubeCookiesExpiredError):
             raise
         except Exception as primary_err:
@@ -273,6 +361,7 @@ def _download_video_sync(url: str) -> str:
             if not is_yt:
                 raise
             print(f"[DEBUG] Primary YouTube video fetch failed ({primary_err}), retrying with mweb/web fallback...")
+            _clear_cached_probe(url)
             _cleanup_file_id(file_id)
             try:
                 return _probe_and_download_video(
@@ -288,12 +377,12 @@ def _download_video_sync(url: str) -> str:
         raise
 
 
-async def download_video(url: str) -> str:
+async def download_video(url: str, prefetched_info: dict = None) -> str:
     """
     Downloads a video from the given URL and returns the path to the downloaded file.
     Runs synchronously but wrapped to not block the event loop.
     """
-    return await asyncio.to_thread(_download_video_sync, url)
+    return await asyncio.to_thread(_download_video_sync, url, prefetched_info)
 
 
 def _select_mp3_bitrate_for_duration(duration: float | int | None) -> int:
@@ -388,13 +477,9 @@ def _download_audio_sync(query: str, original_title: str = "", expected_duration
     bitrate = 192
     if not is_search:
         try:
-            probe_opts = _base_ydl_opts(target=query)
-            with YoutubeDL(probe_opts) as ydl_p:
-                probe_info = ydl_p.extract_info(query, download=False)
-                if 'entries' in probe_info and probe_info['entries']:
-                    probe_info = probe_info['entries'][0]
-                bitrate = _select_mp3_bitrate_for_duration(probe_info.get('duration'))
-        except FileTooLargeError:
+            probe_info = _probe_video_info_sync(query, use_cache=True)
+            bitrate = _select_mp3_bitrate_for_duration(probe_info.get('duration') if isinstance(probe_info, dict) else None)
+        except (FileTooLargeError, YouTubeCookiesExpiredError):
             raise
         except Exception as probe_err:
             if _is_cookie_auth_error(probe_err) and _is_youtube_target(query):

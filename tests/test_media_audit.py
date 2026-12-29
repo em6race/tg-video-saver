@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import AsyncMock, MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -11,7 +12,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import database
 import auto_heal
-from services import tiktok_api
+from services import tiktok_api, downloader
 from handlers import media, admin, callbacks
 
 
@@ -87,6 +88,103 @@ class TestMediaSecurityAndHandlers(unittest.TestCase):
         chunks = media.chunk_media_list(list(range(11)), max_chunk=10)
         self.assertEqual([len(c) for c in chunks], [9, 2])
         self.assertTrue(callable(callbacks.handle_callback_query))
+
+
+class TestYouTubeDurationRouting(unittest.IsolatedAsyncioTestCase):
+    def _make_update(self, text: str):
+        status_msg = AsyncMock()
+        status_msg.edit_text = AsyncMock()
+        status_msg.delete = AsyncMock()
+        msg = MagicMock()
+        msg.text = text
+        msg.caption = None
+        msg.message_id = 42
+        msg.chat_id = 100
+        msg.reply_text = AsyncMock(return_value=status_msg)
+        update = MagicMock()
+        update.effective_message = msg
+        context = MagicMock()
+        return update, context, msg, status_msg
+
+    async def test_short_youtube_video_shows_three_choice_buttons(self):
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        update, context, msg, status_msg = self._make_update(url)
+        info = {"duration": 213}
+        with (
+            patch.object(media, "check_access", AsyncMock(return_value=True)),
+            patch.object(media, "clean_old_downloads", AsyncMock()),
+            patch.object(media, "send_typing_action", AsyncMock()),
+            patch.object(media, "probe_video_info", AsyncMock(return_value=info)),
+            patch.object(media, "process_video", AsyncMock()) as mock_video,
+        ):
+            await media.handle_url(update, context)
+
+        mock_video.assert_not_awaited()
+        status_msg.edit_text.assert_awaited_once()
+        markup = status_msg.edit_text.call_args.kwargs["reply_markup"]
+        callbacks_seen = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+        self.assertEqual(callbacks_seen, ["yt_video", "yt_audio", "yt_both"])
+        status_msg.delete.assert_not_awaited()
+
+    async def test_long_youtube_video_downloads_directly(self):
+        for dur in (600, 900):
+            with self.subTest(duration=dur):
+                url = "https://youtu.be/longvideo12"
+                update, context, msg, status_msg = self._make_update(url)
+                info = {"duration": dur}
+                with (
+                    patch.object(media, "check_access", AsyncMock(return_value=True)),
+                    patch.object(media, "clean_old_downloads", AsyncMock()),
+                    patch.object(media, "send_typing_action", AsyncMock()),
+                    patch.object(media, "probe_video_info", AsyncMock(return_value=info)),
+                    patch.object(media, "process_video", AsyncMock()) as mock_video,
+                ):
+                    await media.handle_url(update, context)
+
+                mock_video.assert_awaited_once_with(msg, context, url, prefetched_info=info)
+                status_msg.delete.assert_awaited_once()
+                for call in status_msg.edit_text.await_args_list:
+                    self.assertNotIn("reply_markup", call.kwargs)
+
+    async def test_unknown_duration_falls_back_to_choice_buttons(self):
+        url = "https://www.youtube.com/watch?v=unknownDur1"
+        update, context, msg, status_msg = self._make_update(url)
+        with (
+            patch.object(media, "check_access", AsyncMock(return_value=True)),
+            patch.object(media, "clean_old_downloads", AsyncMock()),
+            patch.object(media, "send_typing_action", AsyncMock()),
+            patch.object(media, "probe_video_info", AsyncMock(return_value={"duration": None})),
+            patch.object(media, "process_video", AsyncMock()) as mock_video,
+        ):
+            await media.handle_url(update, context)
+
+        mock_video.assert_not_awaited()
+        status_msg.edit_text.assert_awaited_once()
+        markup = status_msg.edit_text.call_args.kwargs["reply_markup"]
+        callbacks_seen = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+        self.assertEqual(callbacks_seen, ["yt_video", "yt_audio", "yt_both"])
+        status_msg.delete.assert_not_awaited()
+
+    async def test_youtube_music_downloads_audio_directly(self):
+        url = "https://music.youtube.com/watch?v=abc12345678"
+        update, context, msg, status_msg = self._make_update(url)
+        with (
+            patch.object(media, "check_access", AsyncMock(return_value=True)),
+            patch.object(media, "clean_old_downloads", AsyncMock()),
+            patch.object(media, "send_typing_action", AsyncMock()),
+            patch.object(media, "probe_video_info", AsyncMock()) as mock_probe,
+            patch.object(media, "process_audio", AsyncMock()) as mock_audio,
+        ):
+            await media.handle_url(update, context)
+
+        mock_probe.assert_not_awaited()
+        mock_audio.assert_awaited_once_with(msg, context, url)
+        status_msg.delete.assert_awaited_once()
+
+    def test_mp3_bitrate_selection_and_long_guard(self):
+        self.assertEqual(downloader._select_mp3_bitrate_for_duration(180), 192)
+        with self.assertRaises(downloader.FileTooLargeError):
+            downloader._select_mp3_bitrate_for_duration(41689)
 
 
 if __name__ == "__main__":

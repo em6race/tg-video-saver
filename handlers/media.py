@@ -12,6 +12,7 @@ from telegram.ext import ContextTypes
 from services.downloader import (
     download_video,
     download_audio,
+    probe_video_info,
     FileTooLargeError,
     YouTubeCookiesExpiredError,
 )
@@ -23,6 +24,7 @@ from handlers.common import check_access, _primary_admin_id
 logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
+YOUTUBE_CHOICE_MAX_DURATION_SEC = 600
 
 _last_cookie_alert_ts = 0.0
 _COOKIE_ALERT_COOLDOWN_SEC = 6 * 3600
@@ -205,7 +207,7 @@ async def process_audio(target_message, context, url):
             except Exception:
                 pass
 
-async def process_video(target_message, context, url):
+async def process_video(target_message, context, url, prefetched_info: dict | None = None):
     cached_id = await get_cached_file_id(url, "video")
     if cached_id:
         try:
@@ -217,7 +219,7 @@ async def process_video(target_message, context, url):
 
     file_path = None
     try:
-        file_path = await download_video(url)
+        file_path = await download_video(url, prefetched_info=prefetched_info)
         with open(file_path, 'rb') as video_file:
             try:
                 msg = await target_message.reply_video(
@@ -247,6 +249,56 @@ async def process_video(target_message, context, url):
                 os.remove(file_path)
             except Exception:
                 pass
+
+async def _handle_youtube_url(msg, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    status_msg = await msg.reply_text("⏳ Перевіряю відео...", reply_to_message_id=msg.message_id)
+    typing_task = asyncio.create_task(send_typing_action(msg.chat_id, context))
+    keep_status_msg = False
+
+    try:
+        info = await probe_video_info(url)
+        duration = info.get("duration") if isinstance(info, dict) else None
+        is_long_video = False
+        if duration is not None:
+            try:
+                is_long_video = float(duration) >= YOUTUBE_CHOICE_MAX_DURATION_SEC
+            except (TypeError, ValueError):
+                is_long_video = False
+
+        if is_long_video:
+            try:
+                await status_msg.edit_text("⏳ Завантажую відео, зачекайте...")
+            except Exception:
+                pass
+            await process_video(msg, context, url, prefetched_info=info)
+            return
+
+        keyboard = [
+            [
+                InlineKeyboardButton("🎬 Відео", callback_data="yt_video"),
+                InlineKeyboardButton("🎵 Аудіо", callback_data="yt_audio"),
+            ],
+            [
+                InlineKeyboardButton("🎬+🎵 Відео та Аудіо", callback_data="yt_both")
+            ]
+        ]
+        markup = InlineKeyboardMarkup(keyboard)
+        prompt_text = "Оберіть, що саме ви хочете завантажити з YouTube:"
+        try:
+            await status_msg.edit_text(prompt_text, reply_markup=markup)
+            keep_status_msg = True
+        except Exception:
+            await msg.reply_text(prompt_text, reply_markup=markup, reply_to_message_id=msg.message_id)
+    except Exception as e:
+        await _handle_media_error(msg, context, e, "відео")
+    finally:
+        typing_task.cancel()
+        if not keep_status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_access(update, context):
@@ -288,16 +340,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         # Check music.youtube.com BEFORE youtube.com so it downloads audio directly!
         if host != "music.youtube.com" and _host_matches(("youtube.com", "youtu.be")):
-            keyboard = [
-                [
-                    InlineKeyboardButton("🎬 Відео", callback_data="yt_video"),
-                    InlineKeyboardButton("🎵 Аудіо", callback_data="yt_audio"),
-                ],
-                [
-                    InlineKeyboardButton("🎬+🎵 Відео та Аудіо", callback_data="yt_both")
-                ]
-            ]
-            await msg.reply_text("Оберіть, що саме ви хочете завантажити з YouTube:", reply_markup=InlineKeyboardMarkup(keyboard), reply_to_message_id=msg.message_id)
+            await _handle_youtube_url(msg, context, url)
             return
 
         status_msg = await msg.reply_text("⏳ Завантажую, зачекайте...")

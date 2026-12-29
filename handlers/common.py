@@ -103,7 +103,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "📥 <b>Як завантажувати відео та музику</b>\n"
         "Просто надішліть боту посилання на потрібне медіа:\n"
         "• <b>TikTok</b>: відео без водяного знаку + MP3 або фото-альбом.\n"
-        "• <b>YouTube</b>: кнопки вибору (🎬 Відео / 🎵 Аудіо / 🎬+🎵 Обидва).\n"
+        "• <b>YouTube</b>: відео до 10 хв — кнопки вибору (🎬 Відео / 🎵 Аудіо / 🎬+🎵 Обидва); від 10 хв — одразу відео.\n"
         "• <b>Instagram / Twitter (X)</b>: Reels та відеопости.\n"
         "• <b>Spotify, SoundCloud, YT Music</b>: MP3 з обкладинкою.\n\n"
         "• /myid — показати ваш Telegram ID.\n"
