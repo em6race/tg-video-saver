@@ -14,7 +14,7 @@ from error_tracker import (
 
 SSH_HOST = os.environ.get("AUTO_HEAL_SSH_HOST", "ubuntu@130.61.116.233")
 SSH_KEY = os.environ.get("AUTO_HEAL_SSH_KEY", os.path.expanduser(r"~/.ssh/id_ed25519"))
-REMOTE_ERROR_DIR = os.environ.get("AUTO_HEAL_REMOTE_ERROR_DIR", "/home/ubuntu/tg-alerts-bot/logs/errors/")
+REMOTE_ERROR_DIR = os.environ.get("AUTO_HEAL_REMOTE_ERROR_DIR", "/home/ubuntu/tg-video-saver/logs/errors/")
 
 
 def sync_remote_errors():

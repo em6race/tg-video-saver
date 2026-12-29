@@ -45,10 +45,9 @@ _PROTECTED_FILES = {
     "error_tracker.py",
     "check_errors.py",
     "database.py",
-    "webapp/auth.py",
     "bot.py",
 }
-_COMPILE_DIRS = ("handlers", "neptun_alerts", "services", "webapp")
+_COMPILE_DIRS = ("handlers", "services")
 
 
 def load_env() -> Dict[str, str]:
@@ -72,7 +71,7 @@ AUTO_PUSH = (os.environ.get("AUTO_HEAL_AUTO_PUSH") or ENV_VARS.get("AUTO_HEAL_AU
 
 SSH_HOST = os.environ.get("AUTO_HEAL_SSH_HOST") or ENV_VARS.get("AUTO_HEAL_SSH_HOST", "")
 SSH_KEY = os.environ.get("AUTO_HEAL_SSH_KEY") or ENV_VARS.get("AUTO_HEAL_SSH_KEY", "")
-REMOTE_ERROR_DIR = os.environ.get("AUTO_HEAL_REMOTE_ERROR_DIR") or ENV_VARS.get("AUTO_HEAL_REMOTE_ERROR_DIR", "/home/ubuntu/tg-alerts-bot/logs/errors/")
+REMOTE_ERROR_DIR = os.environ.get("AUTO_HEAL_REMOTE_ERROR_DIR") or ENV_VARS.get("AUTO_HEAL_REMOTE_ERROR_DIR", "/home/ubuntu/tg-video-saver/logs/errors/")
 
 
 class _FileLock:
@@ -329,10 +328,7 @@ def restart_systemd_service() -> bool:
     current_dir = os.path.abspath(BASE_DIR)
     service_name = os.environ.get("SERVICE_NAME") or ENV_VARS.get("SERVICE_NAME")
     if not service_name:
-        if "tg-alerts-bot" in current_dir:
-            service_name = "tg-alerts-bot"
-        elif "tg-video-saver" in current_dir:
-            service_name = "tg-media-bot"
+        service_name = "tg-media-bot"
 
     if not service_name:
         return False

@@ -30,8 +30,6 @@ from database import (
 )
 from handlers.common import (
     delete_user_command_message,
-    is_media_plugin_enabled,
-    is_alerts_plugin_enabled,
     upgrade_media_dependencies,
 )
 from keyboards import get_main_reply_keyboard
@@ -306,16 +304,12 @@ async def build_users_list_view() -> tuple[str, InlineKeyboardMarkup]:
         ])
         return text, kb
 
-    alerts_on = is_alerts_plugin_enabled()
     lines = [f"👥 <b>Авторизовані користувачі бота ({len(users)}):</b>\n"]
     buttons = []
     for idx, row in enumerate(users[:40], start=1):
         u_id = row[0]
         uname = row[1] or ""
         joined = (row[2] or "")[:10]
-        oblast = row[3] or ""
-        locality = row[4] or ""
-        enabled = bool(row[5]) if row[5] is not None else False
 
         safe_uname = html.escape(uname)
         if safe_uname:
@@ -323,13 +317,7 @@ async def build_users_list_view() -> tuple[str, InlineKeyboardMarkup]:
         else:
             u_display = f"ID: <code>{u_id}</code>"
 
-        if alerts_on:
-            loc_parts = [p for p in [locality, oblast] if p]
-            loc_str = html.escape(", ".join(loc_parts)) if loc_parts else "локацію не обрано"
-            bell = "🟢" if enabled and oblast else "⚪"
-            lines.append(f"{idx}. <b>{u_display}</b> (<code>{u_id}</code>)\n   └ {bell} 📍 {loc_str} | 📅 {joined}")
-        else:
-            lines.append(f"{idx}. <b>{u_display}</b> (<code>{u_id}</code>) | 📅 {joined}")
+        lines.append(f"{idx}. <b>{u_display}</b> (<code>{u_id}</code>) | 📅 {joined}")
         btn_label = f"@{uname}" if uname else f"ID {u_id}"
         buttons.append([
             InlineKeyboardButton(f"❌ Забрати доступ у {btn_label[:20]}", callback_data=f"usr_remove:{u_id}")

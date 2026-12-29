@@ -1,22 +1,18 @@
 import html
 import logging
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
+from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import ContextTypes
 
 from database import is_user_allowed, redeem_invite
 from keyboards import get_main_reply_keyboard
-from handlers.common import (
-    ADMIN_ID,
-    is_media_plugin_enabled,
-    is_alerts_plugin_enabled,
-)
+from handlers.common import ADMIN_ID
 from handlers.admin import build_invite_card_html
 
 logger = logging.getLogger(__name__)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Обробляє команду /start: активація посилань-запрошень та онбординг (HTML-safe)."""
+    """Обробляє команду /start: активація запрошень та вітання для медіа-бота."""
     msg = update.effective_message
     user = update.effective_user
     if not msg or not user:
@@ -25,19 +21,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     username = user.username or user.first_name or ""
     safe_first = html.escape(user.first_name or "Друже")
 
-    welcome_buttons = []
-    if is_alerts_plugin_enabled():
-        try:
-            from webapp.url_manager import get_webapp_url
-            w_url = get_webapp_url()
-            if w_url:
-                welcome_buttons.append([InlineKeyboardButton("🚨 Відкрити Радар (App)", web_app=WebAppInfo(url=w_url))])
-        except Exception:
-            pass
-        welcome_buttons.append([InlineKeyboardButton("⚙️ Налаштувати тривоги", callback_data="open_alerts")])
-        welcome_buttons.append([InlineKeyboardButton("🗺️ Карта тривог України", callback_data="alerts_map_refresh")])
-    welcome_buttons.append([InlineKeyboardButton("❓ Докладна інструкція", callback_data="open_help")])
-    welcome_keyboard = InlineKeyboardMarkup(welcome_buttons)
+    welcome_keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("❓ Докладна інструкція", callback_data="open_help")],
+    ])
 
     args = context.args or []
     if args and args[0].startswith("invite_"):
@@ -84,20 +70,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     except Exception as edit_err:
                         logger.debug(f"Could not update multi-use invite message: {edit_err}")
 
-            media_line = (
-                "🎥 <b>Завантаження медіа:</b> надсилайте посилання на TikTok, YouTube, Instagram, Spotify.\n"
-                if is_media_plugin_enabled() else ""
-            )
-            alerts_line = (
-                "🚨 <b>Повітряні тривоги:</b> сповіщення (🔴/🟡) з подвійним API (NEPTUN + UkraineAlarm).\n"
-                "📡 <b>Інтерактивний Радар App:</b> траєкторія шахедів, конус курсу, ETA та мульти-локації.\n"
-                if is_alerts_plugin_enabled() else ""
-            )
             await msg.reply_text(
                 "🎉 <b>Ласкаво просимо! Доступ активовано!</b>\n\n"
-                "Ваше запрошення успішно активовано:\n\n"
-                f"{media_line}{alerts_line}\n"
-                "👇 <b>З чого почати? Оберіть дію нижче:</b>",
+                "🎥 <b>Завантаження медіа:</b> просто надсилайте посилання на TikTok, YouTube, Instagram, Twitter(X), Spotify або SoundCloud.",
                 reply_markup=welcome_keyboard,
                 parse_mode="HTML",
             )
@@ -131,26 +106,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
     if await is_user_allowed(user_id, ADMIN_ID):
-        features_desc = []
-        if is_media_plugin_enabled():
-            features_desc.append("завантаження музики та відео (TikTok, YouTube, Spotify)")
-        if is_alerts_plugin_enabled():
-            features_desc.append("оперативного моніторингу повітряних тривог 🚨")
-
-        desc_str = " та ".join(features_desc) if features_desc else "ваших щоденних завдань"
-        quick_start_lines = []
-        if is_media_plugin_enabled():
-            quick_start_lines.append("• Надішліть посилання на відео чи трек для завантаження 🎬🎵")
-        if is_alerts_plugin_enabled():
-            quick_start_lines.append("• Відкрийте <b>«🚨 Радар»</b> кнопкою меню або командою /app")
-            quick_start_lines.append("• Натисніть <b>«🚨 Налаштувати тривоги»</b> або надішліть геопозицію 📍")
-        if not quick_start_lines:
-            quick_start_lines.append("• Скористайтесь командою /help для перегляду можливостей бота.")
-
         await msg.reply_text(
             f"Привіт, {safe_first}! 👋\n\n"
-            f"Я ваш персональний бот для {desc_str}.\n\n"
-            "📌 <b>Швидкий старт:</b>\n" + "\n".join(quick_start_lines),
+            "Я ваш персональний бот для завантаження відео та музики (TikTok, YouTube, Instagram, Twitter/X, Spotify, SoundCloud).\n\n"
+            "📌 <b>Швидкий старт:</b>\n"
+            "• Надішліть посилання на відео чи трек для завантаження 🎬🎵",
             reply_markup=get_main_reply_keyboard(),
             parse_mode="HTML",
         )

@@ -1,2 +1,0 @@
-yt-dlp[default]>=2026.11.23
-yt-dlp-ejs>=0.8.0

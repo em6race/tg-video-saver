@@ -18,27 +18,29 @@ from services.downloader import (
 from services.tiktok_api import fetch_tiktok_data
 from services.spotify_api import get_spotify_track_info
 from database import get_cached_file_id, set_cached_file_id
-from handlers.common import check_access
+from handlers.common import check_access, _primary_admin_id
 
 logger = logging.getLogger(__name__)
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
 
 _last_cookie_alert_ts = 0.0
 _COOKIE_ALERT_COOLDOWN_SEC = 6 * 3600
 
 
 async def _notify_admin_cookies_expired(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Notifies ADMIN_ID in Telegram (at most once per 6h) when YouTube cookies expire."""
+    """Notifies primary ADMIN_ID in Telegram (at most once per 6h) when YouTube cookies expire."""
     global _last_cookie_alert_ts
     now = time.time()
     if now - _last_cookie_alert_ts < _COOKIE_ALERT_COOLDOWN_SEC:
         return
-    admin_id = os.getenv("ADMIN_ID")
-    if not admin_id:
+    admin_uid = _primary_admin_id()
+    if admin_uid is None:
         return
     _last_cookie_alert_ts = now
     try:
         await context.bot.send_message(
-            chat_id=int(admin_id),
+            chat_id=admin_uid,
             text=(
                 "⚠️ <b>Сесія YouTube (<code>cookies.txt</code>) закінчилася або Google її скинув.</b>\n\n"
                 "Завантаження з YouTube тимчасово заблоковано перевіркою на бота. "
@@ -85,7 +87,7 @@ async def send_typing_action(chat_id: int, context: ContextTypes.DEFAULT_TYPE) -
             await asyncio.sleep(4)
 
 async def clean_old_downloads():
-    downloads_dir = "downloads"
+    downloads_dir = DOWNLOADS_DIR
     if not os.path.exists(downloads_dir):
         os.makedirs(downloads_dir, exist_ok=True)
         return
@@ -157,7 +159,8 @@ async def process_audio(target_message, context, url):
 
         if track_info.get("thumbnail_url"):
             import uuid as _uuid
-            thumb_path = os.path.join("downloads", f"thumb_{int(time.time())}_{_uuid.uuid4().hex[:6]}.jpg")
+            os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+            thumb_path = os.path.join(DOWNLOADS_DIR, f"thumb_{int(time.time())}_{_uuid.uuid4().hex[:6]}.jpg")
             try:
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                     async with session.get(track_info["thumbnail_url"]) as resp:

@@ -6,10 +6,17 @@ import asyncio
 import logging
 import subprocess
 import traceback
+from datetime import datetime, timezone, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from telegram.error import Conflict, NetworkError, TimedOut
 from dotenv import load_dotenv
+
+try:
+    from zoneinfo import ZoneInfo
+    KYIV_TZ = ZoneInfo("Europe/Kyiv")
+except Exception:
+    KYIV_TZ = timezone(timedelta(hours=2))
 
 from database import is_user_allowed
 from keyboards import get_main_reply_keyboard
@@ -17,6 +24,7 @@ from keyboards import get_main_reply_keyboard
 load_dotenv()
 ADMIN_ID = os.getenv("ADMIN_ID")
 logger = logging.getLogger(__name__)
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _primary_admin_id() -> int | None:
@@ -31,18 +39,8 @@ def _primary_admin_id() -> int | None:
     return None
 
 
-def is_media_plugin_enabled() -> bool:
-    return os.getenv("ENABLE_MEDIA_PLUGIN", "true").strip().lower() in ("1", "true", "yes", "on")
-
-
-def is_alerts_plugin_enabled() -> bool:
-    return os.getenv("ENABLE_ALERTS_PLUGIN", "true").strip().lower() in ("1", "true", "yes", "on")
-
-
 async def upgrade_media_dependencies() -> None:
-    """Upgrades yt-dlp and yt-dlp-ejs when the media plugin is enabled."""
-    if not is_media_plugin_enabled():
-        return
+    """Upgrades yt-dlp and yt-dlp-ejs cleanly."""
     try:
         await asyncio.to_thread(
             subprocess.run,
@@ -99,39 +97,113 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not msg:
         return
 
-    media_section = ""
-    if is_media_plugin_enabled():
-        media_section = (
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "📥 <b>Як завантажувати відео та музику</b>\n"
-            "Просто надішліть боту посилання на потрібне медіа:\n"
-            "• <b>TikTok</b>: відео без водяного знаку + MP3 або фото-альбом.\n"
-            "• <b>YouTube</b>: кнопки вибору (🎬 Відео / 🎵 Аудіо / 🎬+🎵 Обидва).\n"
-            "• <b>Instagram / Twitter (X)</b>: Reels та відеопости.\n"
-            "• <b>Spotify, SoundCloud, YT Music</b>: MP3 з обкладинкою.\n\n"
-        )
-
-    alerts_section = ""
-    if is_alerts_plugin_enabled():
-        alerts_section = (
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "🚨 <b>Моніторинг тривог та Радар (App)</b>\n"
-            "• /app — відкрити інтерактивний додаток у стилі NEPTUN (карта, траєкторії шахедів, ETA, стрічка каналів, до 5 локацій).\n"
-            "• /alerts <code>[місто]</code> — налаштувати локацію через місто, GPS або область.\n"
-            "• /status — перевірити актуальну ситуацію (NEPTUN + UkraineAlarm).\n"
-            "• /map — графічна HD-карта з траєкторіями прямо в чаті.\n"
-            "• /history — історія останніх тривог та статистика за 7 днів.\n"
-            "• /alerts_on / /alerts_off — увімкнути або вимкнути сповіщення.\n\n"
-        )
-
     help_text = (
-        "📖 <b>Довідка користувача</b>\n\n"
-        f"{media_section}"
-        f"{alerts_section}"
+        "📖 <b>Довідка користувача — Media Saver</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "📥 <b>Як завантажувати відео та музику</b>\n"
+        "Просто надішліть боту посилання на потрібне медіа:\n"
+        "• <b>TikTok</b>: відео без водяного знаку + MP3 або фото-альбом.\n"
+        "• <b>YouTube</b>: кнопки вибору (🎬 Відео / 🎵 Аудіо / 🎬+🎵 Обидва).\n"
+        "• <b>Instagram / Twitter (X)</b>: Reels та відеопости.\n"
+        "• <b>Spotify, SoundCloud, YT Music</b>: MP3 з обкладинкою.\n\n"
         "• /myid — показати ваш Telegram ID.\n"
         "• /help — переглянути цю довідку."
     )
     await msg.reply_text(help_text, reply_markup=get_main_reply_keyboard(), parse_mode="HTML")
+
+
+async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Обробляє звичайні текстові повідомлення без URL."""
+    if not await check_access(update, context):
+        return
+
+    msg = update.effective_message
+    text = msg.text.strip() if msg and msg.text else ""
+    if not text:
+        return
+
+    if text in ("❓ Довідка", "❓ Довідка та допомога", "Довідка", "/help"):
+        await help_command(update, context)
+        return
+
+    await msg.reply_text(
+        "Надішліть посилання на відео чи музику (TikTok, YouTube, Instagram, Twitter/X, Spotify, SoundCloud).",
+        reply_markup=get_main_reply_keyboard(),
+    )
+
+
+async def _run_git_cmd(*args: str, timeout: float = 30.0) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        cwd=BASE_DIR,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return -1, "", "timeout"
+    return proc.returncode or 0, out.decode("utf-8", "ignore").strip(), err.decode("utf-8", "ignore").strip()
+
+
+async def auto_update(application) -> None:
+    """Checks GitHub main once daily at 03:00 Kyiv; upgrades yt-dlp and restarts only if HEAD changed."""
+    last_checked_date = ""
+    while True:
+        try:
+            await asyncio.sleep(30)
+            now = datetime.now(KYIV_TZ)
+            today_str = now.strftime("%Y-%m-%d")
+            if now.hour == 3 and now.minute <= 2 and last_checked_date != today_str:
+                last_checked_date = today_str
+                rc0, before_head, _ = await _run_git_cmd("rev-parse", "HEAD")
+                rc1, out1, err1 = await _run_git_cmd("pull", "--ff-only", "origin", "main", timeout=45.0)
+                if rc1 != 0:
+                    logger.warning(f"Nightly git pull skipped/failed: {err1 or out1}")
+                    continue
+                rc2, after_head, _ = await _run_git_cmd("rev-parse", "HEAD")
+                await upgrade_media_dependencies()
+
+                if rc0 == 0 and rc2 == 0 and before_head == after_head:
+                    logger.info("Nightly auto-update: already up to date, skipping restart.")
+                    continue
+
+                comp = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "compileall", "-q",
+                    os.path.join(BASE_DIR, "handlers"),
+                    os.path.join(BASE_DIR, "services"),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, comp_err = await comp.communicate()
+                if comp.returncode != 0:
+                    logger.error(f"Nightly auto-update aborted (compileall failed): {comp_err.decode('utf-8', 'ignore')}")
+                    continue
+
+                admin_uid = _primary_admin_id()
+                if admin_uid is not None:
+                    try:
+                        await application.bot.send_message(
+                            chat_id=admin_uid,
+                            text=f"🔄 <b>Нічне оновлення (03:00):</b> завантажено <code>{html.escape(after_head[:7])}</code>, перезапускаюсь...",
+                            parse_mode="HTML",
+                            disable_notification=True,
+                        )
+                    except Exception:
+                        pass
+
+                logger.info(f"Nightly update {before_head[:7]} -> {after_head[:7]}; requesting clean shutdown.")
+                application.stop_running()
+                return
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"auto_update loop error: {e}")
 
 
 _last_conflict_notify_time = 0.0

@@ -1,4 +1,4 @@
-name: Check Python Syntax
+name: Check Media Saver Bot
 
 on:
   push:
@@ -7,14 +7,17 @@ on:
     branches: [ "main" ]
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v3
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v3
-      with:
-        python-version: "3.11"
-    - name: Check syntax
-      run: |
-        python -m compileall -q .
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Compile check
+        run: python -m compileall -q bot.py database.py keyboards.py error_tracker.py auto_heal.py check_errors.py handlers services tests
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
