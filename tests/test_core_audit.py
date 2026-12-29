@@ -197,12 +197,16 @@ class TestTrajectoryAndFormatter(unittest.TestCase):
         self.assertEqual(len(res["forecast_line"]), 4)
 
     def test_trail_store_jump_filter(self):
+        from datetime import datetime, timezone
         store = trajectory.ThreatTrailStore()
         now_ms = time.time() * 1000.0
-        store.ingest_threat({"id": "j1", "type": "uav", "lat": 50.0, "lon": 30.0, "updatedAt": "2026-12-29T01:00:00Z"}, now_ms=now_ms)
+        t1 = datetime.fromtimestamp((now_ms - 10_000) / 1000.0, timezone.utc).isoformat().replace("+00:00", "Z")
+        t2 = datetime.fromtimestamp((now_ms - 5_000) / 1000.0, timezone.utc).isoformat().replace("+00:00", "Z")
+        store.ingest_threat({"id": "j1", "type": "uav", "lat": 50.0, "lon": 30.0, "updatedAt": t1}, now_ms=now_ms)
         # Teleport 500km in 5 seconds -> resets trail instead of connecting bogus line
-        cleaned = store.ingest_threat({"id": "j1", "type": "uav", "lat": 50.0, "lon": 37.0, "updatedAt": "2026-12-29T01:00:05Z"}, now_ms=now_ms)
+        cleaned = store.ingest_threat({"id": "j1", "type": "uav", "lat": 50.0, "lon": 37.0, "updatedAt": t2}, now_ms=now_ms)
         self.assertEqual(len(cleaned), 1)
+        self.assertAlmostEqual(cleaned[0]["lon"], 37.0, delta=0.01)
 
     def test_formatter_advisory_is_not_ppo_and_never_none(self):
         badge, icon = formatter._get_threat_status_badge({"explanation": "Можлива ціль", "advisory": True})
