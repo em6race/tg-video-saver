@@ -1,17 +1,31 @@
 .env
 venv/
+.venv/
 __pycache__/
 *.pyc
+*.pyo
 cache.db
 cache.db-journal
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+*.sqlite*
+cookies.txt
 downloads/
 *.png
+*.log
 graphify-out/
 
-# Error incident JSON files & Auto-Heal backups
+# Error incident JSON files & Auto-Heal state/backups
 logs/errors/*.json
 !logs/errors/.gitkeep
 *.autoheal_bak
+*.autoheal_*.bak
+.autoheal.lock
 
+# Telegram Mini App dynamic URL, restart state & cached GeoJSON
+.webapp_url
+.webapp_url.tmp
+.restart_state.json
+assets/geojson/

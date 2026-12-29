@@ -18,12 +18,24 @@ load_dotenv()
 ADMIN_ID = os.getenv("ADMIN_ID")
 logger = logging.getLogger(__name__)
 
+
+def _primary_admin_id() -> int | None:
+    raw = ADMIN_ID or ""
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned.lstrip("-").isdigit():
+            try:
+                return int(cleaned)
+            except ValueError:
+                pass
+    return None
+
+
 def is_media_plugin_enabled() -> bool:
-    """Перевіряє, чи увімкнено плагін завантаження медіа (TikTok/YouTube/Spotify) у .env."""
     return os.getenv("ENABLE_MEDIA_PLUGIN", "true").strip().lower() in ("1", "true", "yes", "on")
 
+
 def is_alerts_plugin_enabled() -> bool:
-    """Перевіряє, чи увімкнено плагін моніторингу повітряних тривог у .env."""
     return os.getenv("ENABLE_ALERTS_PLUGIN", "true").strip().lower() in ("1", "true", "yes", "on")
 
 
@@ -42,8 +54,8 @@ async def upgrade_media_dependencies() -> None:
     except Exception as pip_err:
         logger.warning(f"Failed to upgrade yt-dlp packages: {pip_err}")
 
+
 async def check_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Перевіряє, чи має користувач доступ до бота (приватний режим)."""
     if not update.effective_user:
         return False
     user_id = update.effective_user.id
@@ -51,106 +63,99 @@ async def check_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
         return True
 
     if update.effective_message:
-        await update.effective_message.reply_text(
-            "⛔ **Цей бот є приватним.**\n\n"
-            "Використовувати його можуть лише адміністратор та користувачі за персональним посиланням-запрошенням.\n\n"
-            "Зверніться до власника бота, щоб отримати доступ! 🎟️",
-            parse_mode="Markdown"
-        )
+        try:
+            await update.effective_message.reply_text(
+                "⛔ <b>Цей бот є приватним.</b>\n\n"
+                "Використовувати його можуть лише адміністратор та користувачі за персональним запрошенням. 🎟️",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
     return False
 
+
 async def delete_user_command_message(update: Update) -> None:
-    """Видаляє вхідне повідомлення-команду від користувача, щоб чат залишався чистим."""
-    if update and update.message:
+    msg = getattr(update, "effective_message", None)
+    if msg:
         try:
-            await update.message.delete()
+            await msg.delete()
         except Exception as e:
             logger.debug(f"Could not delete user command message: {e}")
 
+
 async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
     user = update.effective_user
-    await update.message.reply_text(f"Ваш Telegram ID: `{user.id}`", parse_mode="Markdown")
+    if msg and user:
+        await msg.reply_text(f"Ваш Telegram ID: <code>{user.id}</code>", parse_mode="HTML")
+
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_access(update, context):
         return
 
     await delete_user_command_message(update)
+    msg = update.effective_message
+    if not msg:
+        return
+
     media_section = ""
     if is_media_plugin_enabled():
         media_section = (
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "📥 **Як завантажувати відео та музику**\n"
+            "📥 <b>Як завантажувати відео та музику</b>\n"
             "Просто надішліть боту посилання на потрібне медіа:\n"
-            "• **TikTok**: скачує відео без водяного знаку + окремо MP3 аудіо або фото-альбом.\n"
-            "• **YouTube**: запропонує кнопки (🎬 Відео / 🎵 MP3 аудіо / 🎬+🎵 Обидва).\n"
-            "• **Instagram / Twitter (X)**: завантажує Reels та відеопости.\n"
-            "• **Spotify, SoundCloud, YT Music**: знаходить і відправляє MP3 з обкладинкою.\n\n"
+            "• <b>TikTok</b>: відео без водяного знаку + MP3 або фото-альбом.\n"
+            "• <b>YouTube</b>: кнопки вибору (🎬 Відео / 🎵 Аудіо / 🎬+🎵 Обидва).\n"
+            "• <b>Instagram / Twitter (X)</b>: Reels та відеопости.\n"
+            "• <b>Spotify, SoundCloud, YT Music</b>: MP3 з обкладинкою.\n\n"
         )
 
     alerts_section = ""
     if is_alerts_plugin_enabled():
         alerts_section = (
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "🚨 **Як налаштувати повітряні тривоги**\n"
-            "1. Напишіть команду `/alerts` (або одразу `/alerts НазваМіста`, наприклад `/alerts Ірпінь`).\n"
-            "2. Ви можете обрати область зі списку, вписати назву свого міста/села або натиснути кнопку **«📍 Надіслати мою геопозицію»** внизу екрана.\n"
-            "3. Бот автоматично визначить координати, район та увімкне сповіщення!\n\n"
-            "**Що означають сповіщення:**\n"
-            "• 🔴 **Червоний рівень** — повітряна тривога! Загроза ракет, балістики, шахедів або КАБ (негайно в укриття!).\n"
-            "• 🟡 **Жовтий рівень** — підвищена небезпека (проліт дронів на підльоті, загроза артобстрілу).\n"
-            "• 🛸 **Цілі поруч** — якщо ви вказали місто або геопозицію, бот вказує курс та точну відстань у км до вас.\n"
-            "• 🟢 **Відбій** — приходить тихо (без звуку), щоб не турбувати вночі.\n"
-            "• 🧹 **Одне оновлюване повідомлення** — бот тримає чат чистим, автоматично редагуючи поточне повідомлення при зміні цілей/рівня небезпеки або відбої.\n\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "🗺 **Карта тривог та швидкі команди**\n"
-            "• `/status` (або `/check`) — перевірити актуальну ситуацію у вашому районі.\n"
-            "• `/history` — історія останніх тривог та статистика за 7 днів.\n"
-            "• `/map` — актуальна графічна HD-карта України з тривогами та цілями в небі.\n"
-            "• `/alerts [місто]` — налаштувати локацію або переглянути меню.\n"
-            "• `/alerts_on` / `/alerts_off` — увімкнути або вимкнути сповіщення.\n\n"
+            "🚨 <b>Моніторинг тривог та Радар (App)</b>\n"
+            "• /app — відкрити інтерактивний додаток у стилі NEPTUN (карта, траєкторії шахедів, ETA, стрічка каналів, до 5 локацій).\n"
+            "• /alerts <code>[місто]</code> — налаштувати локацію через місто, GPS або область.\n"
+            "• /status — перевірити актуальну ситуацію (NEPTUN + UkraineAlarm).\n"
+            "• /map — графічна HD-карта з траєкторіями прямо в чаті.\n"
+            "• /history — історія останніх тривог та статистика за 7 днів.\n"
+            "• /alerts_on / /alerts_off — увімкнути або вимкнути сповіщення.\n\n"
         )
 
-    admin_section = (
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "🎟 **Адміністрування та доступ**\n"
-        "• `/invite` — конструктор запрошень (на 1..N людей та різний час, для адміна).\n"
-        "• `/invites` — список активних запрошень та їх анулювання (для адміна).\n"
-        "• `/users` — список дозволених користувачів (для адміна).\n"
-        "• `/restart` — оновити з GitHub та перезапустити (для адміна).\n"
-        "• `/help` — переглянути цю інструкцію."
-    )
-
     help_text = (
-        "📖 **Повна інструкція з користування ботом**\n\n"
+        "📖 <b>Довідка користувача</b>\n\n"
         f"{media_section}"
         f"{alerts_section}"
-        f"{admin_section}"
+        "• /myid — показати ваш Telegram ID.\n"
+        "• /help — переглянути цю довідку."
     )
-    await update.effective_message.reply_text(help_text, reply_markup=get_main_reply_keyboard(), parse_mode="Markdown")
+    await msg.reply_text(help_text, reply_markup=get_main_reply_keyboard(), parse_mode="HTML")
+
 
 _last_conflict_notify_time = 0.0
 
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Логує помилку та надсилає сповіщення адміну при виникненні винятку."""
     global _last_conflict_notify_time
 
     err = context.error
     if isinstance(err, Conflict):
         logger.warning(f"Telegram API Conflict detected: {err}")
         now = time.time()
-        if ADMIN_ID and (now - _last_conflict_notify_time > 600):
+        admin_uid = _primary_admin_id()
+        if admin_uid is not None and (now - _last_conflict_notify_time > 600):
             _last_conflict_notify_time = now
             try:
                 await context.bot.send_message(
-                    chat_id=int(ADMIN_ID),
+                    chat_id=admin_uid,
                     text=(
-                        "⚠️ **Виявлено конфлікт запуску (Telegram Conflict)!**\n\n"
-                        "З тим самим `BOT_TOKEN` одночасно запущено **два екземпляри бота**.\n"
-                        "*Зупиніть зайвий екземпляр, щоб уникнути дублювання запитів.*"
+                        "⚠️ <b>Виявлено конфлікт запуску (Telegram Conflict)!</b>\n\n"
+                        "З тим самим <code>BOT_TOKEN</code> одночасно запущено <b>два екземпляри бота</b>."
                     ),
-                    parse_mode="Markdown",
-                    disable_notification=True
+                    parse_mode="HTML",
+                    disable_notification=True,
                 )
             except Exception:
                 pass
@@ -161,11 +166,8 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     logger.error("Exception while handling an update:", exc_info=err)
+    tb_string = "".join(traceback.format_exception(err))
 
-    tb_list = traceback.format_exception(None, err, err.__traceback__)
-    tb_string = "".join(tb_list)
-
-    # Запис помилки у сховище logs/errors/ та автозапуск Auto-Heal
     err_record = None
     try:
         from error_tracker import record_error
@@ -173,37 +175,38 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     except Exception as record_exc:
         logger.warning(f"Could not record error to error_tracker: {record_exc}")
 
-    if ADMIN_ID:
+    admin_uid = _primary_admin_id()
+    if admin_uid is not None:
         err_meta = ""
-        kb = None
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Закрити", callback_data="close_admin_msg")]])
         if err_record:
             err_id = err_record["id"]
             err_meta = (
-                f"• <b>ID багу:</b> <code>#{err_id}</code>\n"
-                f"• <b>Файл багу:</b> <code>logs/errors/{err_id}.json</code>\n"
+                f"• <b>ID багу:</b> <code>#{html.escape(err_id)}</code>\n"
+                f"• <b>Файл багу:</b> <code>logs/errors/{html.escape(err_id)}.json</code>\n"
             )
             if err_record.get("occurrences", 1) > 1:
                 err_meta += f"• <b>Повторів:</b> <code>{err_record['occurrences']}</code>\n"
             err_meta += "\n"
 
-            auto_heal_on = os.environ.get("AUTO_HEAL", "true").lower() in ("true", "1", "yes")
-            if auto_heal_on:
-                err_meta += "🩺 <i>Auto-Heal запущено у фоні... Зачекайте результату діагностики.</i>\n\n"
-                kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Закрити", callback_data="close_menu")]])
+            if err_record.get("_auto_heal_spawned"):
+                err_meta += "🩺 <i>Auto-Heal запущено у фоні...</i>\n\n"
+            elif err_record.get("_deduplicated"):
+                err_meta += "ℹ️ <i>Повтор інциденту (дедупліковано).</i>\n\n"
             else:
                 kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🩺 Виправити (Auto-Heal)", callback_data=f"heal_bug:{err_id}")],
-                    [InlineKeyboardButton("❌ Закрити", callback_data="close_menu")],
+                    [InlineKeyboardButton("🩺 Запропонувати фікс (Auto-Heal)", callback_data=f"heal_bug:{err_id}")],
+                    [InlineKeyboardButton("❌ Закрити", callback_data="close_admin_msg")],
                 ])
 
         try:
             message = (
                 "🚨 <b>Увага! У боті виникла необроблена помилка:</b>\n\n"
                 f"{err_meta}"
-                f"<pre><code class=\"language-python\">{html.escape(tb_string[-1500:])}</code></pre>"
+                f'<pre><code class="language-python">{html.escape(tb_string[-1500:])}</code></pre>'
             )
             await context.bot.send_message(
-                chat_id=int(ADMIN_ID),
+                chat_id=admin_uid,
                 text=message,
                 reply_markup=kb,
                 parse_mode="HTML",
@@ -211,7 +214,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         except Exception:
             try:
                 await context.bot.send_message(
-                    chat_id=int(ADMIN_ID),
+                    chat_id=admin_uid,
                     text=f"🚨 Увага! У боті виникла необроблена помилка:\n\n{tb_string[-3000:]}",
                 )
             except Exception as e:

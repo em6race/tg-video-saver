@@ -1,11 +1,18 @@
 import os
 import sys
 import re
+import html
 import logging
 import asyncio
 import subprocess
-from datetime import datetime
-import pytz
+from datetime import datetime, timezone, timedelta
+
+try:
+    from zoneinfo import ZoneInfo
+    KYIV_TZ = ZoneInfo("Europe/Kyiv")
+except Exception:
+    KYIV_TZ = timezone(timedelta(hours=2))
+
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import ContextTypes
 from dotenv import load_dotenv
@@ -56,9 +63,11 @@ def _format_expiry_kyiv(expires_iso: str | None) -> str:
     if not expires_iso:
         return "♾️ Безстроково"
     try:
-        tz = pytz.timezone("Europe/Kiev")
-        exp_dt = datetime.fromisoformat(expires_iso).replace(tzinfo=pytz.utc).astimezone(tz)
-        now_dt = datetime.now(tz)
+        exp_dt = datetime.fromisoformat(expires_iso.strip().replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        exp_dt = exp_dt.astimezone(KYIV_TZ)
+        now_dt = datetime.now(KYIV_TZ)
         if exp_dt.date() == now_dt.date():
             return f"до {exp_dt.strftime('%H:%M')}"
         return f"до {exp_dt.strftime('%d.%m %H:%M')}"
@@ -95,11 +104,11 @@ def get_invite_builder_keyboard(selected_uses: int = 1, selected_dur: int = 30) 
     dur_label = dur_map.get(selected_dur, f"{selected_dur} хв")
 
     text = (
-        "🎟️ **Конструктор посилань-запрошень**\n\n"
-        f"• 👥 **Кількість людей (активацій):** `{uses_label}`\n"
-        f"• ⏳ **Термін дії посилання:** `{dur_label}`\n\n"
-        "Оберіть параметри кнопками нижче та натисніть **«✨ Створити запрошення»**\n"
-        "*(або пишіть швидко: `/invite 3 2h`, `/invite 1 30m`, `/invite 5 7d`, `/invite 2 inf`)*:"
+        "🎟️ <b>Конструктор посилань-запрошень</b>\n\n"
+        f"• 👥 <b>Кількість людей (активацій):</b> <code>{html.escape(uses_label)}</code>\n"
+        f"• ⏳ <b>Термін дії посилання:</b> <code>{html.escape(dur_label)}</code>\n\n"
+        "Оберіть параметри кнопками нижче та натисніть <b>«✨ Створити запрошення»</b>\n"
+        "<i>(або пишіть швидко: <code>/invite 3 2h</code>, <code>/invite 1 30m</code>, <code>/invite 5 7d</code>, <code>/invite 2 inf</code>)</i>:"
     )
 
     uses_row_1 = []
@@ -128,31 +137,29 @@ def get_invite_builder_keyboard(selected_uses: int = 1, selected_dur: int = 30) 
         dur_row_1,
         dur_row_2,
         [InlineKeyboardButton("✨ Створити запрошення", callback_data=f"inv_create:{selected_uses}:{selected_dur}")],
-        [
-            InlineKeyboardButton("📋 Список активних", callback_data="inv_list"),
-            InlineKeyboardButton("🗑️ Очистити всі", callback_data="inv_clear_all")
-        ],
-        [InlineKeyboardButton("❌ Закрити", callback_data="close_menu")]
+        [InlineKeyboardButton("📋 Список активних", callback_data="inv_list"),
+         InlineKeyboardButton("🗑️ Очистити всі", callback_data="inv_clear_all")],
+        [InlineKeyboardButton("❌ Закрити", callback_data="close_admin_msg")]
     ])
     return text, kb
 
 def _parse_duration_arg(arg: str) -> int | None:
-    """Парсить рядок часу типу '30m', '2h', '7d', 'inf', '0' у хвилини (0 = безстроково)."""
+    """Парсить рядок часу типу '30m', '2h', '2год', '7днів', '0' у хвилини (0 = безстроково)."""
     s = arg.strip().lower()
     if s in ("0", "inf", "infinite", "forever", "безліміт", "безстроково", "unlim"):
         return 0
-    m = re.match(r"^(\d+)\s*([mhdхвгді]*)$", s)
+    m = re.match(r"^(\d+)\s*([a-zа-яіїєґ]*)$", s)
     if not m:
         return None
     val = int(m.group(1))
     unit = m.group(2)
     if unit in ("", "m", "min", "хв"):
-        return val
+        return min(val, 525600)
     if unit in ("h", "hr", "год", "г"):
-        return val * 60
+        return min(val * 60, 525600)
     if unit in ("d", "day", "д", "дн", "дні", "днів"):
-        return val * 1440
-    return val
+        return min(val * 1440, 525600)
+    return min(val, 525600)
 
 
 async def send_created_invite_message(bot, chat_id: int, user_id: int, max_uses: int = 1, duration_minutes: int = 30) -> None:
@@ -175,7 +182,8 @@ async def invite_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
     if not await is_admin(user_id, ADMIN_ID):
-        await update.message.reply_text("У вас немає прав для цієї команди 🚫")
+        if update.effective_message:
+            await update.effective_message.reply_text("У вас немає прав для цієї команди 🚫")
         return
 
     await delete_user_command_message(update)
@@ -192,8 +200,8 @@ async def invite_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     pass
             await context.bot.send_message(
                 chat_id=chat_id,
-                text=f"🗑️ Анульовано та видалено **{deleted}** активних посилань-запрошень.",
-                parse_mode="Markdown"
+                text=f"🗑️ Анульовано та видалено <b>{deleted}</b> активних посилань-запрошень.",
+                parse_mode="HTML"
             )
             return
         elif first_arg in ("list", "active", "список", "активні"):
@@ -203,6 +211,9 @@ async def invite_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # Швидке створення через аргументи: /invite [кількість_людей] [час]
         try:
             max_uses = 0 if first_arg in ("0", "inf", "unlim", "безліміт") else int(first_arg)
+            if max_uses < 0:
+                await context.bot.send_message(chat_id=chat_id, text="❌ Кількість використань не може бути від'ємною.")
+                return
             duration_minutes = 30
             if len(args) >= 2:
                 parsed_dur = _parse_duration_arg(args[1])
@@ -215,40 +226,42 @@ async def invite_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # Якщо аргументів немає — відкриваємо зручний інтерактивний конструктор
     text, kb = get_invite_builder_keyboard(selected_uses=1, selected_dur=30)
-    await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="Markdown")
+    await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
 
 async def build_invites_list_view(bot) -> tuple[str, InlineKeyboardMarkup]:
     invites = await get_active_invites()
     bot_info = await bot.get_me()
     if not invites:
         text = (
-            "📋 **Активні посилання-запрошення**\n\n"
+            "📋 <b>Активні посилання-запрошення</b>\n\n"
             "Зараз немає жодного активного запрошення (усі використані або очищені)."
         )
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("➕ Створити нове запрошення", callback_data="inv_open_builder")],
-            [InlineKeyboardButton("❌ Закрити", callback_data="close_menu")]
+            [InlineKeyboardButton("❌ Закрити", callback_data="close_admin_msg")]
         ])
         return text, kb
 
-    lines = [f"📋 **Активні посилання-запрошення ({len(invites)}):**\n"]
+    lines = [f"📋 <b>Активні посилання-запрошення ({len(invites)}):</b>\n"]
     buttons = []
-    for idx, inv in enumerate(invites, start=1):
+    for idx, inv in enumerate(invites[:30], start=1):
         code = inv["code"]
         max_u = inv["max_uses"]
         used_c = inv["used_count"]
-        exp_str = _format_expiry_kyiv(inv["expires_at"])
-        uses_str = _format_uses_label(used_c, max_u)
+        exp_str = html.escape(_format_expiry_kyiv(inv["expires_at"]))
+        uses_str = html.escape(_format_uses_label(used_c, max_u))
         inv_url = f"https://t.me/{bot_info.username}?start=invite_{code}"
-        lines.append(f"{idx}. [`{code}`]({inv_url}) — 👥 **{uses_str}** | ⏳ {exp_str}")
+        lines.append(f'{idx}. <a href="{inv_url}"><code>{html.escape(code)}</code></a> — 👥 <b>{uses_str}</b> | ⏳ {exp_str}')
         buttons.append([
             InlineKeyboardButton(f"❌ Анулювати #{code[:6]} ({uses_str})", callback_data=f"inv_revoke_list:{code}")
         ])
+    if len(invites) > 30:
+        lines.append(f"\n<i>…показано перші 30 із {len(invites)} запрошень</i>")
 
     buttons.append([InlineKeyboardButton("🗑️ Анулювати ВСІ невикористані", callback_data="inv_clear_all")])
     buttons.append([
         InlineKeyboardButton("➕ Створити нове", callback_data="inv_open_builder"),
-        InlineKeyboardButton("❌ Закрити", callback_data="close_menu")
+        InlineKeyboardButton("❌ Закрити", callback_data="close_admin_msg")
     ])
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
@@ -256,17 +269,19 @@ async def invites_list_command(update: Update, context: ContextTypes.DEFAULT_TYP
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
     if not await is_admin(user_id, ADMIN_ID):
-        await update.message.reply_text("У вас немає прав для цієї команди 🚫")
+        if update.effective_message:
+            await update.effective_message.reply_text("У вас немає прав для цієї команди 🚫")
         return
     await delete_user_command_message(update)
     text, kb = await build_invites_list_view(context.bot)
-    await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="Markdown", disable_web_page_preview=True)
+    await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
 async def clear_invites_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
     if not await is_admin(user_id, ADMIN_ID):
-        await update.message.reply_text("У вас немає прав для цієї команди 🚫")
+        if update.effective_message:
+            await update.effective_message.reply_text("У вас немає прав для цієї команди 🚫")
         return
     await delete_user_command_message(update)
     deleted, msgs_to_delete = await clear_unused_invites()
@@ -277,11 +292,9 @@ async def clear_invites_command(update: Update, context: ContextTypes.DEFAULT_TY
             pass
     await context.bot.send_message(
         chat_id=chat_id,
-        text=f"🗑️ Анульовано та видалено **{deleted}** активних запрошень (усі старі посилання тепер недійсні).",
-        parse_mode="Markdown"
+        text=f"🗑️ Анульовано та видалено <b>{deleted}</b> активних запрошень (усі старі посилання тепер недійсні).",
+        parse_mode="HTML"
     )
-
-import html
 
 async def build_users_list_view() -> tuple[str, InlineKeyboardMarkup]:
     users = await get_allowed_users_list()
@@ -289,13 +302,14 @@ async def build_users_list_view() -> tuple[str, InlineKeyboardMarkup]:
         text = "👥 <b>Авторизовані користувачі бота:</b>\n\nСписок користувачів порожній (окрім власника)."
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("➕ Створити запрошення", callback_data="inv_open_builder")],
-            [InlineKeyboardButton("❌ Закрити", callback_data="close_menu")]
+            [InlineKeyboardButton("❌ Закрити", callback_data="close_admin_msg")]
         ])
         return text, kb
 
+    alerts_on = is_alerts_plugin_enabled()
     lines = [f"👥 <b>Авторизовані користувачі бота ({len(users)}):</b>\n"]
     buttons = []
-    for idx, row in enumerate(users, start=1):
+    for idx, row in enumerate(users[:40], start=1):
         u_id = row[0]
         uname = row[1] or ""
         joined = (row[2] or "")[:10]
@@ -309,22 +323,23 @@ async def build_users_list_view() -> tuple[str, InlineKeyboardMarkup]:
         else:
             u_display = f"ID: <code>{u_id}</code>"
 
-        loc_parts = [p for p in [locality, oblast] if p]
-        loc_str = html.escape(", ".join(loc_parts)) if loc_parts else "локацію не обрано"
-        bell = "🟢" if enabled and oblast else "⚪"
-
-        lines.append(
-            f"{idx}. <b>{u_display}</b> (<code>{u_id}</code>)\n"
-            f"   └ {bell} 📍 {loc_str} | 📅 {joined}"
-        )
+        if alerts_on:
+            loc_parts = [p for p in [locality, oblast] if p]
+            loc_str = html.escape(", ".join(loc_parts)) if loc_parts else "локацію не обрано"
+            bell = "🟢" if enabled and oblast else "⚪"
+            lines.append(f"{idx}. <b>{u_display}</b> (<code>{u_id}</code>)\n   └ {bell} 📍 {loc_str} | 📅 {joined}")
+        else:
+            lines.append(f"{idx}. <b>{u_display}</b> (<code>{u_id}</code>) | 📅 {joined}")
         btn_label = f"@{uname}" if uname else f"ID {u_id}"
         buttons.append([
             InlineKeyboardButton(f"❌ Забрати доступ у {btn_label[:20]}", callback_data=f"usr_remove:{u_id}")
         ])
+    if len(users) > 40:
+        lines.append(f"\n<i>…показано перші 40 із {len(users)} користувачів</i>")
 
     buttons.append([
         InlineKeyboardButton("➕ Створити запрошення", callback_data="inv_open_builder"),
-        InlineKeyboardButton("❌ Закрити", callback_data="close_menu")
+        InlineKeyboardButton("❌ Закрити", callback_data="close_admin_msg")
     ])
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
@@ -332,89 +347,102 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
     if not await is_admin(user_id, ADMIN_ID):
-        await update.message.reply_text("У вас немає прав для цієї команди 🚫")
+        if update.effective_message:
+            await update.effective_message.reply_text("У вас немає прав для цієї команди 🚫")
         return
 
     await delete_user_command_message(update)
     text, kb = await build_users_list_view()
     await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
 
+async def _run_git_async(base_dir: str, *args: str, timeout: float = 30.0) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "git", *args,
+        cwd=base_dir,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return -1, "", "git command timed out"
+    return proc.returncode or 0, out.decode("utf-8", "ignore").strip(), err.decode("utf-8", "ignore").strip()
+
 async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
     if not await is_admin(user_id, ADMIN_ID):
-        await update.message.reply_text("У вас немає прав для цієї команди 🚫")
+        if update.effective_message:
+            await update.effective_message.reply_text("У вас немає прав для цієї команди 🚫")
         return
 
     await delete_user_command_message(update)
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
-        text="⏳ Завантажую оновлення з GitHub (гілка `main`) і перезавантажуюсь... 🔄",
-        parse_mode="Markdown",
+        text="⏳ Завантажую оновлення з GitHub (гілка <code>main</code>) і перезавантажуюсь... 🔄",
+        parse_mode="HTML",
         disable_notification=True
     )
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.3)
 
-    git_output = ""
-    pull_success = False
-
-    try:
-        res = subprocess.run(["git", "pull", "origin", "main"], capture_output=True, text=True, check=True)
-        git_output = res.stdout.strip() or "Оновлено успішно."
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rc, out, err = await _run_git_async(base_dir, "pull", "--ff-only", "origin", "main", timeout=45.0)
+    if rc == 0:
+        git_output = out or "Оновлено успішно."
         pull_success = True
-    except Exception as e:
-        err_detail = getattr(e, 'stderr', str(e)) or str(e)
-        logger.warning(f"Git pull failed during restart: {err_detail}. Attempting git fetch & reset...")
-        try:
-            subprocess.run(["git", "fetch", "origin", "main"], capture_output=True, text=True, check=True)
-            res_reset = subprocess.run(["git", "reset", "--hard", "origin/main"], capture_output=True, text=True, check=True)
-            git_output = f"Скинуто до origin/main: {res_reset.stdout.strip()}"
+    else:
+        logger.warning(f"Git pull failed during restart: {err or out}. Attempting fetch & reset...")
+        rc_f, _, err_f = await _run_git_async(base_dir, "fetch", "origin", "main", timeout=45.0)
+        rc_r, out_r, err_r = await _run_git_async(base_dir, "reset", "--hard", "origin/main", timeout=30.0) if rc_f == 0 else (-1, "", err_f)
+        if rc_r == 0:
+            git_output = f"Скинуто до origin/main: {out_r}"
             pull_success = True
-        except Exception as reset_err:
-            git_output = f"Помилка pull: {err_detail}\nПомилка reset: {reset_err}"
+        else:
+            git_output = f"Помилка pull: {err or out}\nПомилка reset: {err_r}"
+            pull_success = False
 
     await upgrade_media_dependencies()
 
+    safe_out = html.escape(git_output[:300])
     if pull_success:
         try:
-            await status_msg.edit_text(f"✅ **Оновлено з GitHub:**\n`{git_output[:300]}`\n\nПерезапуск бота... 🔄", parse_mode="Markdown")
+            await status_msg.edit_text(f"✅ <b>Оновлено з GitHub:</b>\n<code>{safe_out}</code>\n\nПерезапуск бота... 🔄", parse_mode="HTML")
         except Exception:
             pass
     else:
         try:
-            await status_msg.edit_text(f"⚠️ **Не вдалося оновити код:**\n`{git_output[:300]}`\n\nПерезапуск на поточній версії... 🔄", parse_mode="Markdown")
+            await status_msg.edit_text(f"⚠️ <b>Не вдалося оновити код:</b>\n<code>{safe_out}</code>\n\nПерезапуск на поточній версії... 🔄", parse_mode="HTML")
         except Exception:
             pass
 
-    import tempfile
+    # Bot-local restart state file -> eliminates /tmp collision between tg-alerts-bot and tg-media-bot!
     import json
     try:
-        restart_file = os.path.join(tempfile.gettempdir(), "tg_alerts_restart.json")
+        restart_file = os.path.join(base_dir, ".restart_state.json")
         with open(restart_file, "w", encoding="utf-8") as f:
             json.dump({
                 "chat_id": chat_id,
                 "message_id": status_msg.message_id,
-                "git_output": git_output,
+                "git_output": git_output[:400],
                 "pull_success": pull_success,
             }, f)
     except Exception as save_err:
         logger.warning(f"Failed to save restart status file: {save_err}")
 
-    try:
-        if context.application.updater and context.application.updater.running:
-            await context.application.updater.stop()
-    except Exception:
-        pass
-
-    await asyncio.sleep(1)
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    # Graceful shutdown (runs post_shutdown -> closes aiohttp/WS/SSE cleanly; systemd Restart=always restarts!)
+    context.application.stop_running()
 
 
 async def bugs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Виводить список невирішених багів та дозволяє запустити Auto-Heal для адміністратора."""
+    """Виводить HTML-безпечний список невирішених багів та дозволяє запустити Auto-Heal."""
     user_id = update.effective_user.id
     if not await is_admin(user_id, ADMIN_ID):
-        await update.message.reply_text("У вас немає прав для цієї команди 🚫")
+        if update.effective_message:
+            await update.effective_message.reply_text("У вас немає прав для цієї команди 🚫")
         return
 
     await delete_user_command_message(update)
@@ -424,8 +452,8 @@ async def bugs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     buttons = []
     if errors:
-        buttons.append([InlineKeyboardButton("🩺 Автопочинка всіх (Auto-Heal)", callback_data="heal_all_bugs")])
-    buttons.append([InlineKeyboardButton("❌ Закрити", callback_data="close_menu")])
+        buttons.append([InlineKeyboardButton("🩺 Підготувати фікс (Auto-Heal)", callback_data="heal_all_bugs")])
+    buttons.append([InlineKeyboardButton("❌ Закрити", callback_data="close_admin_msg")])
 
     kb = InlineKeyboardMarkup(buttons)
-    await update.effective_message.reply_text(summary, reply_markup=kb, parse_mode="Markdown")
+    await context.bot.send_message(chat_id=update.effective_chat.id, text=summary, reply_markup=kb, parse_mode="HTML")

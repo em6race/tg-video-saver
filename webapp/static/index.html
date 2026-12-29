@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0F17" />
+  <title>Радар Тривог — NEPTUN · UkraineAlarm</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.1.0/dist/maplibre-gl.css" crossorigin="anonymous" />
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.1.0/dist/maplibre-gl.js" crossorigin="anonymous"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=2.0.0" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Loading / Gate / Error Screens -->
+    <div id="screen-loading" class="overlay-screen">
+      <div class="radar-spinner">
+        <div class="radar-ring"></div>
+        <div class="radar-sweep"></div>
+      </div>
+      <p class="overlay-title">Підключення до радара…</p>
+      <p class="overlay-sub">NEPTUN WebSocket · UkraineAlarm API v3</p>
+    </div>
+
+    <div id="screen-invite" class="overlay-screen hidden">
+      <div class="card gate-card">
+        <div class="gate-icon">🔒</div>
+        <h1 class="gate-title">Доступ за запрошенням</h1>
+        <p class="gate-text">Цей радар приватний. Введіть код запрошення або надішліть посилання від адміністратора.</p>
+        <input id="invite-code-input" type="text" class="input" placeholder="Код або https://t.me/...?start=invite_..." autocomplete="off" />
+        <button id="invite-submit-btn" class="btn btn-primary btn-full">Активувати доступ</button>
+        <p id="invite-error" class="form-error hidden"></p>
+      </div>
+    </div>
+
+    <div id="screen-error" class="overlay-screen hidden">
+      <div class="card gate-card">
+        <div class="gate-icon">📡</div>
+        <h1 class="gate-title">Не вдалося завантажити радар</h1>
+        <p id="error-message" class="gate-text">Перевірте підключення до мережі та спробуйте ще раз.</p>
+        <button id="retry-bootstrap-btn" class="btn btn-primary btn-full">Спробувати ще раз</button>
+      </div>
+    </div>
+
+    <!-- Main Workspace -->
+    <main id="workspace" class="workspace hidden">
+      <!-- Stale / Offline Banner -->
+      <div id="stale-banner" class="stale-banner hidden">
+        <span class="stale-dot"></span>
+        <span id="stale-text">Немає зв'язку — дані можуть бути застарілими</span>
+      </div>
+
+      <!-- Tab 1: Map -->
+      <section id="tab-map" class="tab-view active">
+        <div id="map-container" class="map-container"></div>
+        <div id="map-fallback" class="map-fallback hidden">
+          <p>WebGL карта тимчасово недоступна. Перейдіть на вкладку «Радар» або оновіть сторінку.</p>
+        </div>
+
+        <!-- Floating Top Status Pill -->
+        <div class="map-top-hud">
+          <button id="hud-loc-btn" class="hud-pill" type="button">
+            <span id="hud-status-dot" class="status-dot green"></span>
+            <div class="hud-pill-text">
+              <div id="hud-loc-name" class="hud-loc-name">Оберіть локацію</div>
+              <div id="hud-loc-sub" class="hud-loc-sub">Оновлення…</div>
+            </div>
+            <span class="hud-chevron">▾</span>
+          </button>
+          <div class="hud-badges">
+            <span id="hud-source-badge" class="source-chip">
+              <span id="hud-ws-dot" class="tiny-dot"></span>
+              <span id="hud-source-label">NEPTUN · UA</span>
+            </span>
+            <span id="hud-threat-count" class="count-chip">0</span>
+          </div>
+        </div>
+
+        <!-- Pick-on-map Banner -->
+        <div id="pick-mode-banner" class="pick-banner hidden">
+          <span>Торкніться точки на карті</span>
+          <button id="cancel-pick-btn" class="btn btn-ghost btn-sm" type="button">Скасувати</button>
+        </div>
+
+        <!-- Map Floating Controls -->
+        <div class="map-controls">
+          <button id="btn-center-loc" class="fab-btn" title="До моєї локації" type="button">◎</button>
+          <button id="btn-fit-ua" class="fab-btn" title="Уся Україна" type="button">⊞</button>
+          <button id="btn-toggle-traj" class="fab-btn active" title="Траєкторії" type="button">⤤</button>
+          <button id="btn-toggle-rings" class="fab-btn active" title="Радіуси" type="button">◯</button>
+          <button id="btn-toggle-tot" class="fab-btn active" title="ТОТ" type="button">⧄</button>
+          <button id="btn-toggle-legend" class="fab-btn" title="Легенда" type="button">?</button>
+        </div>
+
+        <!-- Attribution Footer -->
+        <div class="map-attribution">
+          <a href="https://neptun.in.ua/" target="_blank" rel="noopener noreferrer">Дані: NEPTUN</a> · UkraineAlarm · Live
+        </div>
+      </section>
+
+      <!-- Tab 2: Radar + Feed -->
+      <section id="tab-radar" class="tab-view scrollable">
+        <div class="panel-header">
+          <h2 class="panel-title">Радар і стрічка</h2>
+          <span id="radar-updated" class="panel-meta">Live</span>
+        </div>
+        <div class="segmented" id="radar-subtabs">
+          <button class="seg-btn active" data-sub="nearby" type="button">Поруч</button>
+          <button class="seg-btn" data-sub="all" type="button">Уся Україна</button>
+          <button class="seg-btn" data-sub="feed" type="button">Стрічка</button>
+        </div>
+        <div id="radar-content" class="panel-list"></div>
+      </section>
+
+      <!-- Tab 3: History -->
+      <section id="tab-history" class="tab-view scrollable">
+        <div class="panel-header">
+          <h2 class="panel-title">Історія тривог</h2>
+          <div class="segmented compact" id="history-days">
+            <button class="seg-btn active" data-days="7" type="button">7д</button>
+            <button class="seg-btn" data-days="30" type="button">30д</button>
+          </div>
+        </div>
+        <div id="history-kpi" class="kpi-grid"></div>
+        <div class="card chart-card">
+          <div class="card-head">Тривоги по днях</div>
+          <div id="history-chart" class="svg-chart"></div>
+        </div>
+        <div id="history-list" class="panel-list"></div>
+      </section>
+
+      <!-- Tab 4: Settings -->
+      <section id="tab-settings" class="tab-view scrollable">
+        <div class="panel-header">
+          <h2 class="panel-title">Налаштування</h2>
+          <button id="btn-add-location" class="btn btn-primary btn-sm" type="button">+ Локація</button>
+        </div>
+        <div id="locations-list" class="panel-list"></div>
+
+        <div class="card settings-card">
+          <div class="card-head">Сповіщення та радар</div>
+          <label class="switch-row">
+            <span>Звук сповіщень у боті</span>
+            <input id="set-sound" type="checkbox" />
+          </label>
+          <div class="row-2col">
+            <label class="field">
+              <span>Тихий режим з</span>
+              <input id="set-quiet-start" type="time" class="input" />
+            </label>
+            <label class="field">
+              <span>до</span>
+              <input id="set-quiet-end" type="time" class="input" />
+            </label>
+          </div>
+          <label class="switch-row">
+            <span>Пробивати тихий режим при червоній тривозі</span>
+            <input id="set-quiet-bypass" type="checkbox" />
+          </label>
+          <label class="switch-row">
+            <span>Показувати траєкторії та конуси</span>
+            <input id="set-show-traj" type="checkbox" />
+          </label>
+          <label class="switch-row">
+            <span>Показувати радіуси небезпеки</span>
+            <input id="set-show-rings" type="checkbox" />
+          </label>
+          <label class="switch-row">
+            <span>Показувати контур ТОТ</span>
+            <input id="set-show-tot" type="checkbox" />
+          </label>
+          <label class="switch-row">
+            <span>Перевірка статусу путіна</span>
+            <input id="set-putin" type="checkbox" />
+          </label>
+          <label class="field">
+            <span>Джерело карти</span>
+            <select id="set-source-mode" class="input">
+              <option value="dual">Подвійний API (NEPTUN + UkraineAlarm)</option>
+              <option value="official">Тільки офіційний (UkraineAlarm)</option>
+              <option value="neptun">Тільки NEPTUN</option>
+            </select>
+          </label>
+          <button id="btn-save-settings" class="btn btn-primary btn-full" type="button">Зберегти налаштування</button>
+        </div>
+
+        <div class="card settings-card actions-card">
+          <button id="btn-send-map" class="btn btn-secondary btn-full" type="button">📤 Надіслати HD-карту в чат</button>
+          <button id="btn-add-home" class="btn btn-ghost btn-full hidden" type="button">📲 Додати на головний екран</button>
+        </div>
+
+        <p id="settings-disclaimer" class="disclaimer-box"></p>
+      </section>
+
+      <!-- Tab 5: Admin -->
+      <section id="tab-admin" class="tab-view scrollable">
+        <div class="panel-header">
+          <h2 class="panel-title">Адмін-панель</h2>
+          <button id="btn-refresh-admin" class="btn btn-ghost btn-sm" type="button">↻</button>
+        </div>
+        <div id="admin-telemetry" class="card settings-card"></div>
+        <div class="card settings-card">
+          <div class="card-head">Нове запрошення</div>
+          <div class="row-2col">
+            <label class="field">
+              <span>Місць (0=∞)</span>
+              <input id="adm-inv-uses" type="number" min="0" max="500" value="1" class="input" />
+            </label>
+            <label class="field">
+              <span>Хвилин (0=∞)</span>
+              <input id="adm-inv-dur" type="number" min="0" max="525600" value="60" class="input" />
+            </label>
+          </div>
+          <button id="btn-adm-create-inv" class="btn btn-primary btn-full" type="button">Створити інвайт</button>
+          <div id="adm-inv-result" class="inv-result hidden"></div>
+        </div>
+        <div class="card settings-card">
+          <div class="card-head">Активні інвайти</div>
+          <div id="admin-invites-list"></div>
+        </div>
+        <div class="card settings-card">
+          <div class="card-head">Користувачі</div>
+          <div id="admin-users-list"></div>
+        </div>
+        <div class="card settings-card">
+          <div class="card-head">Невирішені баги</div>
+          <div id="admin-bugs-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation -->
+    <nav id="bottom-nav" class="bottom-nav hidden">
+      <button class="nav-item active" data-tab="map" type="button">
+        <span class="nav-icon">🗺</span>
+        <span class="nav-label">Карта</span>
+      </button>
+      <button class="nav-item" data-tab="radar" type="button">
+        <span class="nav-icon">📡</span>
+        <span class="nav-label">Радар</span>
+      </button>
+      <button class="nav-item" data-tab="history" type="button">
+        <span class="nav-icon">📜</span>
+        <span class="nav-label">Історія</span>
+      </button>
+      <button class="nav-item" data-tab="settings" type="button">
+        <span class="nav-icon">⚙️</span>
+        <span class="nav-label">Опції</span>
+      </button>
+      <button id="nav-admin" class="nav-item hidden" data-tab="admin" type="button">
+        <span class="nav-icon">🛡</span>
+        <span class="nav-label">Адмін</span>
+      </button>
+    </nav>
+
+    <!-- Bottom Sheet Overlay -->
+    <div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
+    <div id="sheet" class="bottom-sheet hidden" role="dialog" aria-modal="true">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h3 id="sheet-title" class="sheet-title"></h3>
+        <button id="sheet-close-btn" class="icon-close" type="button" aria-label="Закрити">✕</button>
+      </div>
+      <div id="sheet-body" class="sheet-body"></div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="/static/map_engine.js?v=2.0.0"></script>
+  <script src="/static/app.js?v=2.0.0"></script>
+</body>
+</html>

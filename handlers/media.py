@@ -156,12 +156,13 @@ async def process_audio(target_message, context, url):
         file_path = audio_result["file_path"]
 
         if track_info.get("thumbnail_url"):
-            thumb_path = f"downloads/thumb_{int(time.time())}.jpg"
+            import uuid as _uuid
+            thumb_path = os.path.join("downloads", f"thumb_{int(time.time())}_{_uuid.uuid4().hex[:6]}.jpg")
             try:
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                     async with session.get(track_info["thumbnail_url"]) as resp:
                         if resp.status == 200:
-                            img_bytes = await resp.read()
+                            img_bytes = await resp.content.read(5 * 1024 * 1024)
                             img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
                             img.thumbnail((320, 320), Image.Resampling.LANCZOS)
                             img.save(thumb_path, "JPEG", quality=90)
@@ -234,7 +235,7 @@ async def process_video(target_message, context, url):
                     pool_timeout=60
                 )
                 if msg and msg.document:
-                    await set_cached_file_id(url, "video", msg.document.file_id)
+                    await set_cached_file_id(url, "video_doc", msg.document.file_id)
     except Exception as e:
         await _handle_media_error(target_message, context, e, "відео")
     finally:
@@ -249,32 +250,41 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     import re
-    raw_text = update.message.text.strip() if update.message and update.message.text else ""
+    import urllib.parse
+    msg = update.effective_message
+    if not msg:
+        return
+    raw_text = (msg.text or msg.caption or "").strip()
     url_match = re.search(r"https?://[^\s]+", raw_text)
     url = url_match.group(0) if url_match else raw_text
     await clean_old_downloads()
 
-
     try:
-        supported_domains = [
+        parsed_url = urllib.parse.urlparse(url)
+        host = (parsed_url.hostname or "").lower().rstrip(".")
+        supported_suffixes = (
             "tiktok.com",
             "youtube.com", "youtu.be",
             "instagram.com",
             "twitter.com", "x.com",
-            "spotify.com", "spotify.link", "spotify:",
-            "music.youtube.com",
-            "soundcloud.com"
-        ]
+            "spotify.com", "spotify.link",
+            "soundcloud.com",
+        )
+        def _host_matches(suffixes):
+            return parsed_url.scheme in ("http", "https") and any(host == s or host.endswith("." + s) for s in suffixes)
 
-        if not any(domain in url.lower() for domain in supported_domains):
-            await update.message.reply_text("Вибачте, але я поки що не підтримую завантаження з цього сайту 😔\n\nЯ вмію працювати з: **TikTok, YouTube, Instagram, Twitter(X), Spotify та SoundCloud**.", parse_mode="Markdown")
+        if not _host_matches(supported_suffixes):
+            await msg.reply_text("Вибачте, але я поки що не підтримую завантаження з цього сайту 😔\n\nЯ вмію працювати з: <b>TikTok, YouTube, Instagram, Twitter(X), Spotify та SoundCloud</b>.", parse_mode="HTML")
             return
 
-        if any(x in url.lower() for x in ["/album/", "/playlist/", "/artist/", "/podcast/", "/show/", "/episode/", "/user/"]) and any(domain in url.lower() for domain in ["spotify", "music.youtube", "soundcloud"]):
-            await update.message.reply_text("Будь ласка, надішліть посилання на **окремий трек** (пісню), і я з радістю його завантажу! 🎵", parse_mode="Markdown")
+        url_low = url.lower()
+        is_music_host = _host_matches(("spotify.com", "spotify.link", "soundcloud.com")) or host == "music.youtube.com"
+        if is_music_host and any(x in url_low for x in ("/album/", "/playlist/", "/artist/", "/podcast/", "/show/", "/episode/", "/user/")):
+            await msg.reply_text("Будь ласка, надішліть посилання на <b>окремий трек</b> (пісню), і я з радістю його завантажу! 🎵", parse_mode="HTML")
             return
 
-        if any(domain in url.lower() for domain in ["youtube.com", "youtu.be"]):
+        # Check music.youtube.com BEFORE youtube.com so it downloads audio directly!
+        if host != "music.youtube.com" and _host_matches(("youtube.com", "youtu.be")):
             keyboard = [
                 [
                     InlineKeyboardButton("🎬 Відео", callback_data="yt_video"),
@@ -284,15 +294,16 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                     InlineKeyboardButton("🎬+🎵 Відео та Аудіо", callback_data="yt_both")
                 ]
             ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            await update.message.reply_text("Оберіть, що саме ви хочете завантажити з YouTube:", reply_markup=reply_markup, reply_to_message_id=update.message.message_id)
+            await msg.reply_text("Оберіть, що саме ви хочете завантажити з YouTube:", reply_markup=InlineKeyboardMarkup(keyboard), reply_to_message_id=msg.message_id)
             return
 
-        status_msg = await update.message.reply_text("⏳ Завантажую, зачекайте...")
-        typing_task = asyncio.create_task(send_typing_action(update.message.chat_id, context))
+        status_msg = await msg.reply_text("⏳ Завантажую, зачекайте...")
+        typing_task = asyncio.create_task(send_typing_action(msg.chat_id, context))
 
         try:
-            if "tiktok.com" in url:
+            if _host_matches(("tiktok.com",)):
+                tiktok_sent = False
+                data = None
                 try:
                     data = await fetch_tiktok_data(url)
 
@@ -305,11 +316,9 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                                     await asyncio.sleep(0.5)
                                 if len(chunk) == 1:
                                     with open(chunk[0], 'rb') as photo_file:
-                                        await update.message.reply_photo(
+                                        await msg.reply_photo(
                                             photo=photo_file,
-                                            write_timeout=60,
-                                            read_timeout=60,
-                                            pool_timeout=60
+                                            write_timeout=60, read_timeout=60, pool_timeout=60
                                         )
                                 elif len(chunk) >= 2:
                                     opened_files = []
@@ -319,11 +328,9 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                                             f = open(photo_path, 'rb')
                                             opened_files.append(f)
                                             media_group.append(InputMediaPhoto(f))
-                                        await update.message.reply_media_group(
+                                        await msg.reply_media_group(
                                             media=media_group,
-                                            write_timeout=60,
-                                            read_timeout=60,
-                                            pool_timeout=60
+                                            write_timeout=60, read_timeout=60, pool_timeout=60
                                         )
                                     finally:
                                         for f in opened_files:
@@ -331,6 +338,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                                                 f.close()
                                             except Exception:
                                                 pass
+                            tiktok_sent = True
                         finally:
                             for photo_path in photo_paths:
                                 try:
@@ -338,54 +346,50 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                                         os.remove(photo_path)
                                 except Exception:
                                     pass
-
-                        if data.get("audio"):
-                            try:
-                                with open(data["audio"], 'rb') as audio_file:
-                                    await update.message.reply_audio(
-                                        audio=audio_file,
-                                        title=data.get("title", "TikTok Audio"),
-                                        performer="TikTok",
-                                        write_timeout=60,
-                                        read_timeout=60,
-                                        pool_timeout=60
-                                    )
-                            finally:
-                                try:
-                                    if os.path.exists(data["audio"]):
-                                        os.remove(data["audio"])
-                                except Exception:
-                                    pass
                     else:
                         video_path = data["media"][0]
-                        with open(video_path, 'rb') as video_file:
-                            try:
-                                await update.message.reply_video(video=video_file, write_timeout=60, read_timeout=60, pool_timeout=60)
-                            except Exception as vid_e:
-                                logger.warning(f"Failed to send as video: {vid_e}. Trying as document...")
-                                video_file.seek(0)
-                                await update.message.reply_document(document=video_file, write_timeout=60, read_timeout=60, pool_timeout=60)
-                        if os.path.exists(video_path):
-                            os.remove(video_path)
+                        try:
+                            with open(video_path, 'rb') as video_file:
+                                try:
+                                    await msg.reply_video(video=video_file, write_timeout=60, read_timeout=60, pool_timeout=60)
+                                except Exception as vid_e:
+                                    logger.warning(f"Failed to send as video: {vid_e}. Trying as document...")
+                                    video_file.seek(0)
+                                    await msg.reply_document(document=video_file, write_timeout=60, read_timeout=60, pool_timeout=60)
+                            tiktok_sent = True
+                        finally:
+                            if os.path.exists(video_path):
+                                try:
+                                    os.remove(video_path)
+                                except Exception:
+                                    pass
 
-                        if data.get("audio"):
+                    if data.get("audio"):
+                        try:
                             with open(data["audio"], 'rb') as audio_file:
-                                await update.message.reply_audio(
+                                await msg.reply_audio(
                                     audio=audio_file,
                                     title=data.get("title", "TikTok Audio"),
                                     performer="TikTok",
                                     write_timeout=60, read_timeout=60, pool_timeout=60
                                 )
+                        except Exception as aud_err:
+                            logger.warning(f"TikTok audio send failed (video already sent={tiktok_sent}): {aud_err}")
+                        finally:
                             if os.path.exists(data["audio"]):
-                                os.remove(data["audio"])
+                                try:
+                                    os.remove(data["audio"])
+                                except Exception:
+                                    pass
                 except Exception as tk_err:
-                    logger.warning(f"TikTok API failed ({tk_err}). Falling back to yt-dlp...")
-                    await process_video(update.message, context, url)
+                    if not tiktok_sent:
+                        logger.warning(f"TikTok API failed ({tk_err}). Falling back to yt-dlp...")
+                        await process_video(msg, context, url)
 
-            elif any(domain in url for domain in ["spotify.com", "spotify.link", "spotify:", "music.youtube.com", "soundcloud.com"]):
-                await process_audio(update.message, context, url)
+            elif is_music_host:
+                await process_audio(msg, context, url)
             else:
-                await process_video(update.message, context, url)
+                await process_video(msg, context, url)
         finally:
             typing_task.cancel()
             try:
@@ -394,4 +398,4 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 pass
 
     except Exception as e:
-        await _handle_media_error(update.message, context, e, "медіа")
+        await _handle_media_error(msg, context, e, "медіа")

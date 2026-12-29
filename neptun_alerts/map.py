@@ -1,89 +1,107 @@
-import os
-import time
+import io
+import html
 import math
-import aiohttp
+import asyncio
 import logging
-from datetime import datetime
-import pytz
+from datetime import datetime, timezone, timedelta
+from typing import Optional, Tuple, Union
 from PIL import Image, ImageDraw
 
-from .geocoding import _normalize_apostrophe
+try:
+    from zoneinfo import ZoneInfo
+    KYIV_TZ = ZoneInfo("Europe/Kyiv")
+except Exception:
+    KYIV_TZ = timezone(timedelta(hours=2))
+
+from .districts_map import canonical_district_key, canonical_oblast_key
+from .realtime import data_hub
+from .trajectory import compute_threat_trajectory
 
 logger = logging.getLogger(__name__)
 
-NEPTUN_OBLASTS_GEOJSON_URL = "https://neptun.in.ua/oblasts.geojson"
-NEPTUN_RAIONS_GEOJSON_URL = "https://neptun.in.ua/raions.geojson"
 
-_GEOJSON_CACHE = {
-    "oblasts": None,
-    "raions": None
-}
-
-async def _ensure_geojson_loaded():
-    """Завантажує контури областей та районів України з NEPTUN при першому виклику."""
-    if _GEOJSON_CACHE["oblasts"] and _GEOJSON_CACHE["raions"]:
+def _draw_dashed_line(draw: ImageDraw.ImageDraw, p1: tuple, p2: tuple, fill: tuple, width: int = 2, dash: int = 8, gap: int = 6) -> None:
+    x1, y1 = p1
+    x2, y2 = p2
+    dx, dy = x2 - x1, y2 - y1
+    dist = math.hypot(dx, dy)
+    if dist < 1:
         return
+    ux, uy = dx / dist, dy / dist
+    pos = 0.0
+    while pos < dist:
+        end = min(dist, pos + dash)
+        draw.line([(x1 + ux * pos, y1 + uy * pos), (x1 + ux * end, y1 + uy * end)], fill=fill, width=width)
+        pos += dash + gap
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; TGAlertBot/1.0; +https://neptun.in.ua)"
-    }
-    async with aiohttp.ClientSession(headers=headers) as session:
-        if not _GEOJSON_CACHE["oblasts"]:
-            async with session.get(NEPTUN_OBLASTS_GEOJSON_URL, timeout=15) as r1:
-                if r1.status == 200:
-                    _GEOJSON_CACHE["oblasts"] = await r1.json()
-        if not _GEOJSON_CACHE["raions"]:
-            async with session.get(NEPTUN_RAIONS_GEOJSON_URL, timeout=15) as r2:
-                if r2.status == 200:
-                    _GEOJSON_CACHE["raions"] = await r2.json()
 
-async def generate_alerts_map_image(alerts_data: dict, threats_data: dict, user_sub: dict = None) -> tuple[str, str]:
-    """
-    Генерує актуальне зображення карти повітряних тривог та цілей України у стилі NEPTUN.
-    Повертає (шлях_до_файлу_png, текстовий_опис_карти).
-    """
-    await _ensure_geojson_loaded()
-    oblasts_geo = _GEOJSON_CACHE["oblasts"] or {}
-    raions_geo = _GEOJSON_CACHE["raions"] or {}
-
+def _render_map_png_bytes(
+    oblasts_geo: dict,
+    raions_geo: dict,
+    alerts_data: dict,
+    threats_data: dict,
+    ua_data: Optional[list],
+    user_sub: Optional[dict],
+) -> Tuple[bytes, int, int, int]:
+    """Pure CPU PIL render executed inside asyncio.to_thread() -> returns (png_bytes, red_cnt, yellow_cnt, active_threats)."""
     width, height = 1440, 960
     pad_x, pad_y = 55, 65
     min_lon, max_lon = 22.05, 40.30
     min_lat, max_lat = 44.25, 52.45
 
-    def project(lon: float, lat: float) -> tuple[float, float]:
+    def project(lon: float, lat: float) -> Tuple[float, float]:
         x = pad_x + (lon - min_lon) / (max_lon - min_lon) * (width - 2 * pad_x)
         y = height - pad_y - (lat - min_lat) / (max_lat - min_lat) * (height - 2 * pad_y)
         return (x, y)
 
-    img = Image.new("RGB", (width, height), color=(14, 19, 27))
-    draw = ImageDraw.Draw(img)
+    img = Image.new("RGB", (width, height), color=(11, 15, 23))
+    draw = ImageDraw.Draw(img, "RGBA")
 
-    raions_list = alerts_data.get("raions", [])
-    oblasts_list = alerts_data.get("oblasts", [])
+    raions_list = (alerts_data or {}).get("raions") or []
+    oblasts_list = (alerts_data or {}).get("oblasts") or []
 
-    red_raions = set(_normalize_apostrophe(r.get("key", "")).lower() for r in raions_list if r.get("level") == "red")
-    yellow_raions = set(_normalize_apostrophe(r.get("key", "")).lower() for r in raions_list if r.get("level") == "yellow")
+    red_raions = {canonical_district_key(r.get("key") or r.get("name") or "") for r in raions_list if isinstance(r, dict) and (r.get("level") or "red") == "red" and (r.get("key") or r.get("name"))}
+    yellow_raions = {canonical_district_key(r.get("key") or r.get("name") or "") for r in raions_list if isinstance(r, dict) and (r.get("level") or "") == "yellow" and (r.get("key") or r.get("name"))}
+    red_oblasts = {canonical_oblast_key(o.get("key") or o.get("name") or "") for o in oblasts_list if isinstance(o, dict) and (o.get("level") or "red") == "red" and (o.get("key") or o.get("name"))}
+    yellow_oblasts = {canonical_oblast_key(o.get("key") or o.get("name") or "") for o in oblasts_list if isinstance(o, dict) and (o.get("level") or "") == "yellow" and (o.get("key") or o.get("name"))}
 
-    red_oblasts = set(_normalize_apostrophe(o.get("key", "")).lower() for o in oblasts_list if o.get("level") == "red")
-    yellow_oblasts = set(_normalize_apostrophe(o.get("key", "")).lower() for o in oblasts_list if o.get("level") == "yellow")
+    # Merge official UkraineAlarm states/districts so /map matches /status
+    if isinstance(ua_data, list):
+        for item in ua_data:
+            if not isinstance(item, dict) or not (item.get("activeAlerts") or []):
+                continue
+            rt = item.get("regionType")
+            rn = item.get("regionName") or ""
+            if rt == "State":
+                ck = canonical_oblast_key(rn)
+                if ck:
+                    red_oblasts.add(ck)
+            elif rt == "District":
+                ck = canonical_district_key(rn)
+                if ck:
+                    red_raions.add(ck)
 
-    # 1. Спочатку замальовуємо всі області базовим кольором (або червоним/жовтим, якщо вся область у тривозі)
-    for feat in oblasts_geo.get("features", []):
-        props = feat.get("properties", {})
-        ob_key = _normalize_apostrophe(props.get("key", "")).lower()
-        fill_col = (26, 35, 48)
-        out_col = (42, 55, 76)
+    red_raions.discard("")
+    yellow_raions.discard("")
+    red_oblasts.discard("")
+    yellow_oblasts.discard("")
+
+    # 1. Oblast fills
+    for feat in (oblasts_geo.get("features") or []):
+        props = feat.get("properties") or {}
+        ob_key = canonical_oblast_key(props.get("key") or props.get("name") or "")
+        fill_col = (24, 33, 46, 255)
+        out_col = (42, 55, 76, 255)
         if ob_key in red_oblasts:
-            fill_col = (180, 36, 42)
-            out_col = (245, 75, 75)
+            fill_col = (165, 34, 42, 255)
+            out_col = (245, 75, 75, 255)
         elif ob_key in yellow_oblasts:
-            fill_col = (205, 145, 20)
-            out_col = (245, 185, 45)
+            fill_col = (195, 138, 22, 255)
+            out_col = (245, 185, 45, 255)
 
-        geom = feat.get("geometry", {})
+        geom = feat.get("geometry") or {}
         gtype = geom.get("type")
-        coords = geom.get("coordinates", [])
+        coords = geom.get("coordinates") or []
         polys = coords if gtype == "MultiPolygon" else [coords] if gtype == "Polygon" else []
         for poly in polys:
             if poly and poly[0]:
@@ -91,25 +109,22 @@ async def generate_alerts_map_image(alerts_data: dict, threats_data: dict, user_
                 if len(pts) >= 3:
                     draw.polygon(pts, fill=fill_col, outline=out_col)
 
-    # 2. Малюємо всі райони (raions.geojson) з їхніми актуальними рівнями (red / yellow)
-    for feat in raions_geo.get("features", []):
-        props = feat.get("properties", {})
-        r_key = _normalize_apostrophe(props.get("key", "")).lower()
-
+    # 2. Raion fills
+    for feat in (raions_geo.get("features") or []):
+        props = feat.get("properties") or {}
+        r_key = canonical_district_key(props.get("key") or props.get("name") or "")
+        fill_col = None
+        out_col = (38, 50, 68, 255)
         if r_key in red_raions:
-            fill_col = (188, 38, 45)
-            out_col = (255, 85, 85)
+            fill_col = (188, 38, 45, 255)
+            out_col = (255, 85, 85, 255)
         elif r_key in yellow_raions:
-            fill_col = (214, 152, 22)
-            out_col = (248, 190, 50)
-        else:
-            # Якщо район спокійний, малюємо лише тонку сітку району
-            fill_col = None
-            out_col = (38, 50, 68)
+            fill_col = (214, 152, 22, 255)
+            out_col = (248, 190, 50, 255)
 
-        geom = feat.get("geometry", {})
+        geom = feat.get("geometry") or {}
         gtype = geom.get("type")
-        coords = geom.get("coordinates", [])
+        coords = geom.get("coordinates") or []
         polys = coords if gtype == "MultiPolygon" else [coords] if gtype == "Polygon" else []
         for poly in polys:
             if poly and poly[0]:
@@ -120,112 +135,153 @@ async def generate_alerts_map_image(alerts_data: dict, threats_data: dict, user_
                     else:
                         draw.line(pts, fill=out_col, width=1)
 
-    # 3. Поверх районів малюємо чіткі межі областей
-    for feat in oblasts_geo.get("features", []):
-        geom = feat.get("geometry", {})
+    # 3. Oblast borders
+    for feat in (oblasts_geo.get("features") or []):
+        geom = feat.get("geometry") or {}
         gtype = geom.get("type")
-        coords = geom.get("coordinates", [])
+        coords = geom.get("coordinates") or []
         polys = coords if gtype == "MultiPolygon" else [coords] if gtype == "Polygon" else []
         for poly in polys:
             if poly and poly[0]:
                 pts = [project(pt[0], pt[1]) for pt in poly[0]]
                 if len(pts) >= 3:
-                    draw.line(pts, fill=(88, 112, 148), width=2)
+                    draw.line(pts, fill=(88, 112, 148, 255), width=2)
 
-    # 4. Малюємо активні повітряні цілі (threats) та вектори їх руху
+    # 4. Active threats + historical trails + dashed forecast trajectory vectors
     active_threats_count = 0
-    for t in threats_data.get("threats", []):
-        if t.get("status") != "active":
+    for t in ((threats_data or {}).get("threats") or []):
+        if not isinstance(t, dict) or t.get("status", "active") != "active":
             continue
         active_threats_count += 1
-        t_lat = t.get("lat")
-        t_lon = t.get("lon")
-        if t_lat is None or t_lon is None or t.get("areaOnly"):
+        if t.get("areaOnly"):
+            continue
+        try:
+            t_lat = float(t["lat"])
+            t_lon = float(t["lon"])
+        except (KeyError, TypeError, ValueError):
             continue
 
-        tx, ty = project(t_lon, t_lat)
-        t_type = t.get("type", "uav")
+        traj = compute_threat_trajectory(t, trail_store=data_hub.trail_store)
+        t_type = str(t.get("type") or "uav").lower()
+        raw_t_title = str(t.get("explanationShort") or t.get("title") or "").lower()
 
-        raw_t_title = (t.get("explanationShort") or t.get("title") or "").lower()
-        if t_type in ("mig31k", "kinzhal", "ballistic", "ballistic_missile", "hypersonic") or any(w in raw_t_title for w in ["баліст", "кинжал", "кинджал"]):
-            marker_col = (255, 30, 70)       # Гіперзвук / Балістика (Яскраво-червоний)
-        elif t_type in ("missile", "cruise_missile") or "ракета" in raw_t_title:
-            marker_col = (255, 50, 220)      # Крилаті ракети (Яскраво-пурпуровий)
-        elif t_type in ("kab", "guided_bomb", "aviation", "tactical_aviation") or any(w in raw_t_title for w in ["каб", "фаб", "авіаційн"]):
-            marker_col = (255, 110, 30)      # КАБи / Ворожа авіація (Помаранчево-червоний)
+        if t_type in ("mig31k", "kinzhal", "ballistic", "ballistic_missile", "hypersonic") or any(w in raw_t_title for w in ("баліст", "кинжал", "кинджал")):
+            marker_col = (255, 30, 70, 255)
+        elif t_type in ("missile", "cruise_missile") or "ракет" in raw_t_title:
+            marker_col = (226, 56, 79, 255)
+        elif t_type in ("kab", "guided_bomb", "aviation", "tactical_aviation") or any(w in raw_t_title for w in ("каб", "фаб", "авіаційн")):
+            marker_col = (217, 83, 30, 255)
         elif t_type in ("jet_uav", "jet_drone") or "реактивн" in raw_t_title:
-            marker_col = (190, 80, 255)      # Реактивні БпЛА (Фіолетовий)
-        elif t_type in ("artillery", "mlrs", "grad") or any(w in raw_t_title for w in ["артобстріл", "рсзв", "град"]):
-            marker_col = (240, 130, 20)      # Артобстріл / РСЗВ (Темно-помаранчевий)
-        elif t_type in ("naval", "sea_launch") or "морськ" in raw_t_title:
-            marker_col = (30, 190, 230)      # Загроза з моря (Бирюзовий)
-        elif t_type in ("recon", "recon_uav") or any(w in raw_t_title for w in ["орлан", "zala", "supercam", "розвід"]):
-            marker_col = (80, 200, 255)      # Розвідувальні БпЛА (Блакитний)
+            marker_col = (190, 80, 255, 255)
+        elif t_type in ("recon", "recon_uav") or any(w in raw_t_title for w in ("орлан", "zala", "supercam", "розвід")):
+            marker_col = (31, 155, 216, 255)
         else:
-            marker_col = (255, 210, 40)      # Поршневі БпЛА / Шахеди (Жовто-помаранчевий)
+            marker_col = (240, 130, 14, 255)
 
-        # Зовнішній ореол та точка
-        r_outer = 9
-        r_inner = 5
-        draw.ellipse((tx - r_outer, ty - r_outer, tx + r_outer, ty + r_outer), outline=marker_col, width=2)
-        draw.ellipse((tx - r_inner, ty - r_inner, tx + r_inner, ty + r_inner), fill=marker_col)
+        # Draw historical trail
+        trail_pts = traj.get("trail") or []
+        if len(trail_pts) >= 2:
+            t_xy = [project(p[0], p[1]) for p in trail_pts]
+            draw.line(t_xy, fill=(marker_col[0], marker_col[1], marker_col[2], 145), width=2)
 
-        # Напрямок польоту (стрілка за курсом heading)
+        # Draw forecast dashed line
+        f_pts = traj.get("forecast_line") or []
+        if len(f_pts) >= 2:
+            for idx in range(len(f_pts) - 1):
+                p1 = project(f_pts[idx][0], f_pts[idx][1])
+                p2 = project(f_pts[idx + 1][0], f_pts[idx + 1][1])
+                _draw_dashed_line(draw, p1, p2, fill=(marker_col[0], marker_col[1], marker_col[2], 200), width=2)
+
+        tx, ty = project(t_lon, t_lat)
+        draw.ellipse((tx - 9, ty - 9, tx + 9, ty + 9), outline=marker_col, width=2)
+        draw.ellipse((tx - 5, ty - 5, tx + 5, ty + 5), fill=marker_col)
+
         heading = t.get("heading")
-        if heading is not None:
-            rad = math.radians(float(heading))
-            arrow_len = 24
-            ex = tx + arrow_len * math.sin(rad)
-            ey = ty - arrow_len * math.cos(rad)
-            draw.line([(tx, ty), (ex, ey)], fill=marker_col, width=3)
+        if heading is not None and not f_pts:
+            try:
+                rad = math.radians(float(heading))
+                draw.line([(tx, ty), (tx + 24 * math.sin(rad), ty - 24 * math.cos(rad))], fill=marker_col, width=3)
+            except (TypeError, ValueError):
+                pass
 
-    # 5. Якщо у користувача збережені власні координати — малюємо його точку (блакитно-зелений пін)
+    # 5. User pin
     if user_sub and user_sub.get("lat") is not None and user_sub.get("lon") is not None:
-        ux, uy = project(user_sub["lon"], user_sub["lat"])
-        draw.ellipse((ux - 11, uy - 11, ux + 11, uy + 11), fill=(0, 220, 130), outline=(255, 255, 255), width=3)
-        draw.ellipse((ux - 4, uy - 4, ux + 4, uy + 4), fill=(255, 255, 255))
+        try:
+            ux, uy = project(float(user_sub["lon"]), float(user_sub["lat"]))
+            draw.ellipse((ux - 11, uy - 11, ux + 11, uy + 11), fill=(0, 220, 130, 255), outline=(255, 255, 255, 255), width=3)
+            draw.ellipse((ux - 4, uy - 4, ux + 4, uy + 4), fill=(255, 255, 255, 255))
+        except (TypeError, ValueError):
+            pass
 
-    # 6. Кольорові індикатори легенди внизу зліва
+    # 6. Legend swatches
     legend_items = [
-        ((188, 38, 45), (255, 85, 85)),   # Червоний
-        ((214, 152, 22), (248, 190, 50)), # Жовтий
-        ((26, 35, 48), (88, 112, 148)),   # Спокійно
-        ((255, 210, 40), (255, 210, 40)), # Цілі
+        ((188, 38, 45, 255), (255, 85, 85, 255)),
+        ((214, 152, 22, 255), (248, 190, 50, 255)),
+        ((24, 33, 46, 255), (88, 112, 148, 255)),
+        ((240, 130, 14, 255), (240, 130, 14, 255)),
     ]
-    lx = 40
-    ly = height - 45
+    lx, ly = 40, height - 45
     for idx, (f_c, o_c) in enumerate(legend_items):
         bx = lx + idx * 42
         draw.rectangle((bx, ly, bx + 26, ly + 18), fill=f_c, outline=o_c, width=2)
 
-    os.makedirs("downloads", exist_ok=True)
-    map_path = f"downloads/neptun_map_{int(time.time())}.png"
-    img.save(map_path, "PNG")
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), len(red_raions) + len(red_oblasts), len(yellow_raions) + len(yellow_oblasts), active_threats_count
 
-    # Підготовка текстового опису до карти
-    tz = pytz.timezone("Europe/Kiev")
-    now_str = datetime.now(tz).strftime("%H:%M:%S (%d.%m.%Y)")
-    red_count = len(red_raions) + len(red_oblasts)
-    yellow_count = len(yellow_raions) + len(yellow_oblasts)
 
+async def generate_alerts_map_image(
+    alerts_data: dict,
+    threats_data: dict,
+    user_sub: Optional[dict] = None,
+    ua_data: Optional[list] = None,
+) -> Tuple[io.BytesIO, str]:
+    """
+    Генерує HD-карту тривог України у пам'яті (io.BytesIO, БЕЗ колізій файлів і GPS-витоків!)
+    у фоновому потоці asyncio.to_thread().
+    Повертає (png_buffer, html_caption).
+    """
+    _, _, oblasts_geo = await data_hub.get_geojson("oblasts")
+    _, _, raions_geo = await data_hub.get_geojson("raions")
+
+    if not oblasts_geo or not raions_geo:
+        raise RuntimeError("Не вдалося завантажити контури GeoJSON для побудови карти.")
+
+    if ua_data is None:
+        ua_data = data_hub.get_ukraine_alarm_snapshot()
+
+    png_bytes, red_count, yellow_count, active_threats_count = await asyncio.to_thread(
+        _render_map_png_bytes,
+        oblasts_geo,
+        raions_geo,
+        alerts_data or {},
+        threats_data or {},
+        ua_data,
+        user_sub,
+    )
+
+    now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S (%d.%m.%Y)")
     caption_lines = [
-        f"🗺 **Карта повітряних тривог України**",
-        f"🕒 Станом на: **{now_str}**\n",
-        f"🔴 Червоний рівень (тривога): **{red_count}** р-н/обл.",
-        f"🟡 Жовтий рівень (підвищена небезпека): **{yellow_count}** р-н/обл.",
-        f"🛸 Повітряних цілей у небі: **{active_threats_count}**"
+        "🗺 <b>Карта повітряних тривог України</b>",
+        f"🕒 Станом на: <b>{now_str}</b>\n",
+        f"🔴 Червоний рівень (тривога): <b>{red_count}</b> р-н/обл.",
+        f"🟡 Жовтий рівень (підвищена небезпека): <b>{yellow_count}</b> р-н/обл.",
+        f"🛸 Повітряних цілей у небі: <b>{active_threats_count}</b>",
     ]
-    if user_sub and user_sub.get("lat") is not None:
+    if user_sub and user_sub.get("lat") is not None and user_sub.get("lon") is not None:
         loc_name = user_sub.get("locality") or ""
         ob_name = user_sub.get("oblast") or ""
         short_ob = ob_name.replace(" область", " обл.") if ob_name else ""
         if loc_name and short_ob and loc_name not in short_ob:
-            loc_label = f" ({loc_name}, {short_ob})"
+            loc_label = f" ({html.escape(loc_name)}, {html.escape(short_ob)})"
         elif loc_name or short_ob:
-            loc_label = f" ({loc_name or short_ob})"
+            loc_label = f" ({html.escape(loc_name or short_ob)})"
         else:
             loc_label = ""
-        caption_lines.append(f"🟢 *Ваша геопозиція{loc_label} позначена зелено-білою точкою на карті*")
+        caption_lines.append(f"🟢 <i>Ваша геопозиція{loc_label} позначена зелено-білою точкою</i>")
 
-    caption_lines.append("\n🔗 [Дані: Карта повітряних тривог — NEPTUN](https://neptun.in.ua/)")
-    return map_path, "\n".join(caption_lines)
+    caption_lines.append('\n🔗 <a href="https://neptun.in.ua/">Дані: Карта повітряних тривог — NEPTUN</a> · UkraineAlarm')
+
+    bio = io.BytesIO(png_bytes)
+    bio.name = "alerts_map.png"
+    return bio, "\n".join(caption_lines)

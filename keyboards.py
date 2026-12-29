@@ -1,21 +1,36 @@
 import os
 import html
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, WebAppInfo
 
 ALERT_REFRESH_COOLDOWN = 3   # Секунди кулдауну для ручного оновлення
 
+
+def _get_optional_webapp_url() -> str:
+    try:
+        from webapp.url_manager import get_webapp_url
+        return get_webapp_url()
+    except Exception:
+        return ""
+
+
 def get_alert_inline_keyboard(sound_enabled: bool = True, putin_enabled: bool = True) -> InlineKeyboardMarkup:
     """Повертає головну інлайн-клавіатуру для картки статусу тривог."""
-    return InlineKeyboardMarkup([
+    rows = []
+    w_url = _get_optional_webapp_url()
+    if w_url:
+        rows.append([InlineKeyboardButton("📡 Відкрити Радар", web_app=WebAppInfo(url=w_url))])
+    rows.extend([
         [
             InlineKeyboardButton("🔄 Оновити", callback_data="refresh_alert_status"),
-            InlineKeyboardButton("🗺️ Карта", callback_data="alerts_map_refresh")
+            InlineKeyboardButton("🗺️ Карта", callback_data="alerts_map_refresh"),
         ],
         [
             InlineKeyboardButton("📜 Історія", callback_data="alerts_history"),
-            InlineKeyboardButton("⚙️ Меню", callback_data="alerts_settings_menu")
-        ]
+            InlineKeyboardButton("⚙️ Меню", callback_data="alerts_settings_menu"),
+        ],
     ])
+    return InlineKeyboardMarkup(rows)
+
 
 def get_alert_settings_keyboard(sound_enabled: bool = True, putin_enabled: bool = True) -> InlineKeyboardMarkup:
     """Повертає інлайн-кнопки меню налаштувань (місто, звук, путін, назад до статусу)."""
@@ -41,6 +56,7 @@ def get_alert_settings_keyboard(sound_enabled: bool = True, putin_enabled: bool 
             InlineKeyboardButton("🔙 Назад до статусу", callback_data="back_to_status")
         ]
     ])
+
 
 def build_alert_settings_view(sub: dict | None) -> tuple[str, InlineKeyboardMarkup]:
     """Формує текст та клавіатуру окремого вікна меню налаштувань."""
@@ -71,6 +87,7 @@ def build_alert_settings_view(sub: dict | None) -> tuple[str, InlineKeyboardMark
     )
     kb = get_alert_settings_keyboard(sound_enabled, putin_enabled)
     return text, kb
+
 
 def get_main_reply_keyboard() -> ReplyKeyboardMarkup:
     """Повертає адаптивну меню-клавіатуру внизу екрана Telegram залежно від конфігурації плагінів."""

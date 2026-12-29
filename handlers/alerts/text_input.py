@@ -1,3 +1,4 @@
+import html
 import logging
 from telegram import Update
 from telegram.ext import ContextTypes
@@ -17,39 +18,43 @@ from handlers.alerts.commands import (
     status_command,
     map_command,
     alerts_history_command,
+    app_command,
 )
 
 logger = logging.getLogger(__name__)
 
+
 async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Обробляє звичайні текстові повідомлення: команди меню та геокодинг міст для тривог."""
+    """Обробляє звичайні текстові повідомлення: кнопки меню та геокодинг міст (HTML-safe)."""
     if not await check_access(update, context):
         return
 
-    text = update.message.text.strip() if update.message and update.message.text else ""
+    msg = update.effective_message
+    text = msg.text.strip() if msg and msg.text else ""
     if not text:
         return
 
     user_id = update.effective_user.id
 
-    # 1. Загальні команди та кнопки меню
     if text in ("❓ Довідка", "❓ Довідка та допомога", "Довідка", "/help"):
         await help_command(update, context)
         return
 
-    # 2. Обробка кнопок плагіна тривог
     if is_alerts_plugin_enabled():
         if text in ("📊 Статус тривоги", "Статус тривоги", "/status", "/check"):
             await status_command(update, context)
             return
-        elif text in ("🗺️ Карта тривог", "Карта тривог", "/map"):
+        if text in ("🗺️ Карта тривог", "Карта тривог", "/map"):
             await map_command(update, context)
             return
-        elif text in ("📜 Історія тривог", "Історія тривог", "Історія", "/history"):
+        if text in ("📜 Історія тривог", "Історія тривог", "Історія", "/history"):
             await alerts_history_command(update, context)
             return
-        elif text in ("🚨 Налаштувати тривоги", "Налаштувати тривоги", "/alerts"):
+        if text in ("🚨 Налаштувати тривоги", "Налаштувати тривоги", "/alerts"):
             await alerts_command(update, context)
+            return
+        if text in ("📡 Радар (App)", "🚨 Радар", "/app"):
+            await app_command(update, context)
             return
 
         sub = await get_user_subscription(user_id)
@@ -58,28 +63,32 @@ async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
 
         if should_try_geocode:
-            status_msg = await update.message.reply_text(f"🔍 Шукаю населений пункт «{text}»...")
+            safe_q = html.escape(text)
+            status_msg = await msg.reply_text(f"🔍 Шукаю населений пункт «{safe_q}»...", parse_mode="HTML")
             geo = await forward_geocode(text)
             if geo:
-                await status_msg.delete()
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
                 await prompt_location_confirmation(update, context, geo)
                 return
             else:
                 await status_msg.edit_text(
-                    f"❌ Не вдалося знайти населений пункт «{text}» в Україні 🇺🇦\n\n"
+                    f"❌ Не вдалося знайти населений пункт «<b>{safe_q}</b>» в Україні 🇺🇦\n\n"
                     "Спробуйте:\n"
-                    "• Написати назву точніше (наприклад: *Бровари*, *м. Одеса*, *с. Софіївська Борщагівка*)\n"
-                    "• Або натиснути кнопку **«📍 Надіслати мою геопозицію»** внизу екрана\n"
+                    "• Написати назву точніше (наприклад: <i>Бровари</i>, <i>м. Одеса</i>, <i>с. Софіївська Борщагівка</i>)\n"
+                    "• Або натиснути кнопку <b>«📍 Надіслати мою геопозицію»</b> внизу екрана\n"
                     "• Або оберіть область вручну у /alerts",
-                    parse_mode="Markdown"
+                    parse_mode="HTML",
                 )
                 return
 
-    # 3. Підказка за замовчуванням
-    hint = (
-        "Будь ласка, надішліть посилання на медіа (TikTok, YouTube, Instagram, Spotify) або скористайтеся меню кнопок нижче 🚨"
-        if is_media_plugin_enabled()
-        else "Напишіть назву вашого міста для налаштування тривог або скористайтеся кнопками меню внизу екрана 🚨"
-    )
+    if is_media_plugin_enabled() and not is_alerts_plugin_enabled():
+        hint = "Надішліть посилання на відео чи музику (TikTok, YouTube, Instagram, Spotify, SoundCloud)."
+    elif is_media_plugin_enabled():
+        hint = "Надішліть посилання на медіа або скористайтеся меню кнопок нижче 🚨"
+    else:
+        hint = "Напишіть назву вашого міста для налаштування тривог або скористайтеся кнопками меню внизу екрана 🚨"
 
-    await update.message.reply_text(hint, reply_markup=get_main_reply_keyboard())
+    await msg.reply_text(hint, reply_markup=get_main_reply_keyboard())

@@ -1,9 +1,16 @@
 import os
 import re
+import json
 import logging
 import asyncio
+from pathlib import Path
 from dotenv import load_dotenv
-from telegram import Update, BotCommand
+
+# IMPORTANT: Load environment variables BEFORE importing handlers/neptun_alerts/database!
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+from telegram import Update, BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -30,6 +37,7 @@ from handlers.admin import (
     bugs_command,
 )
 from handlers.alerts import (
+    app_command,
     alerts_command,
     status_command,
     alerts_on_command,
@@ -44,30 +52,69 @@ from handlers.alerts import (
     alerts_monitoring_loop,
     auto_update,
 )
-
-# Load environment variables
-load_dotenv()
+from neptun_alerts import data_hub, close_geocoding_session
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_ID = os.getenv("ADMIN_ID")
+ADMIN_ID = os.getenv("ADMIN_ID") or ""
 
 if not TOKEN:
     raise ValueError("No BOT_TOKEN or TELEGRAM_BOT_TOKEN provided. Please set it in .env file or environment variables.")
 
-# Enable logging
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
+
+def _parse_admin_ids(raw: str) -> list[int]:
+    out = []
+    for part in (raw or "").split(","):
+        cleaned = part.strip()
+        if cleaned.lstrip("-").isdigit():
+            try:
+                out.append(int(cleaned))
+            except ValueError:
+                pass
+    return out
+
+
+async def _finalize_restart_state(application: Application) -> None:
+    state_file = BASE_DIR / ".restart_state.json"
+    if not state_file.is_file():
+        return
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        chat_id = data.get("chat_id")
+        msg_id = data.get("message_id")
+        if chat_id and msg_id:
+            try:
+                await application.bot.edit_message_text(
+                    chat_id=int(chat_id),
+                    message_id=int(msg_id),
+                    text="✅ <b>Бот успішно оновлено та перезапущено!</b>",
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.debug(f"Could not edit restart state message: {e}")
+    except Exception as e:
+        logger.debug(f"Failed reading .restart_state.json: {e}")
+    finally:
+        try:
+            state_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 async def post_init(application: Application) -> None:
     alerts_enabled = is_alerts_plugin_enabled()
+    webapp_enabled = os.getenv("ENABLE_WEBAPP", "true").strip().lower() in ("1", "true", "yes", "on")
 
-    commands = [
-        BotCommand("start", "Запустити бота"),
-    ]
+    # Public commands ONLY in default scope (NO admin commands leaked!)
+    user_commands = [BotCommand("start", "Запустити бота")]
     if alerts_enabled:
-        commands.extend([
+        user_commands.extend([
+            BotCommand("app", "Відкрити інтерактивний радар (App)"),
             BotCommand("alerts", "Налаштування тривог та локація"),
             BotCommand("status", "Поточний стан тривог у вашому районі"),
             BotCommand("history", "Історія останніх тривог та статистика"),
@@ -75,25 +122,69 @@ async def post_init(application: Application) -> None:
             BotCommand("alerts_off", "Вимкнути сповіщення"),
             BotCommand("map", "Карта тривог України зараз"),
         ])
-    commands.extend([
-        BotCommand("help", "Як користуватися та можливості"),
+    user_commands.append(BotCommand("help", "Як користуватися та можливості"))
+    await application.bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
+
+    admin_commands = user_commands + [
         BotCommand("invite", "Конструктор запрошень (адмін)"),
         BotCommand("invites", "Список активних запрошень (адмін)"),
         BotCommand("clear_invites", "Анулювати невикористані інвайти (адмін)"),
-        BotCommand("users", "Список користувачів (для адміна)"),
+        BotCommand("users", "Список користувачів (адмін)"),
         BotCommand("bugs", "Список та автопочинка багів (адмін)"),
         BotCommand("restart", "Оновити з GitHub та перезапустити (адмін)"),
-    ])
-    await application.bot.set_my_commands(commands)
+    ]
+    for aid in _parse_admin_ids(ADMIN_ID):
+        try:
+            await application.bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=aid))
+        except Exception as e:
+            logger.debug(f"Could not set admin commands scope for {aid}: {e}")
 
-    logger.info(f"Bot commands registered (Alerts: {alerts_enabled}). Bot is ready.")
+    await _finalize_restart_state(application)
 
-    # Запуск фонового моніторингу тривог (тільки якщо плагін увімкнено)
+    bg_tasks: list[asyncio.Task] = []
+    application.bot_data["bg_tasks"] = bg_tasks
+
+    # Strict Plugin Isolation: AlertsDataHub, Mini App server & monitoring loop ONLY when ENABLE_ALERTS_PLUGIN=true!
     if alerts_enabled:
-        asyncio.create_task(alerts_monitoring_loop(application))
+        await data_hub.start()
+        if webapp_enabled:
+            try:
+                from webapp import start_webapp_server
+                await start_webapp_server(application.bot, data_hub)
+            except Exception as e:
+                logger.exception(f"Failed starting Telegram Mini App server: {e}")
+        bg_tasks.append(asyncio.create_task(alerts_monitoring_loop(application), name="alerts-monitoring"))
 
-    # Запуск фонового автооновлення з GitHub
-    asyncio.create_task(auto_update(application))
+    bg_tasks.append(asyncio.create_task(auto_update(application), name="auto-update"))
+    logger.info(
+        f"Bot ready (Alerts={alerts_enabled}, WebApp={alerts_enabled and webapp_enabled}, Media={is_media_plugin_enabled()})."
+    )
+
+
+async def post_shutdown(application: Application) -> None:
+    logger.info("Shutting down bot background services...")
+    bg_tasks: list[asyncio.Task] = application.bot_data.get("bg_tasks") or []
+    for t in bg_tasks:
+        t.cancel()
+    if bg_tasks:
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    try:
+        from webapp import stop_webapp_server
+        await stop_webapp_server()
+    except Exception as e:
+        logger.debug(f"stop_webapp_server warning: {e}")
+
+    try:
+        await data_hub.stop()
+    except Exception as e:
+        logger.debug(f"data_hub.stop warning: {e}")
+
+    try:
+        await close_geocoding_session()
+    except Exception as e:
+        logger.debug(f"close_geocoding_session warning: {e}")
+
 
 def main() -> None:
     media_enabled = is_media_plugin_enabled()
@@ -101,7 +192,7 @@ def main() -> None:
     print(f"Starting Telegram bot (Media: {media_enabled}, Alerts: {alerts_enabled})...")
 
     if media_enabled:
-        downloads_dir = "downloads"
+        downloads_dir = str(BASE_DIR / "downloads")
         if os.path.exists(downloads_dir):
             import shutil
             try:
@@ -111,7 +202,7 @@ def main() -> None:
         os.makedirs(downloads_dir, exist_ok=True)
 
     request = HTTPXRequest(
-        connection_pool_size=8,
+        connection_pool_size=16,
         connect_timeout=30.0,
         read_timeout=30.0,
         write_timeout=30.0,
@@ -122,14 +213,17 @@ def main() -> None:
         Application.builder()
         .token(TOKEN)
         .request(request)
+        .concurrent_updates(True)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 
-    # Реєстрація централізованого обробника помилок
     application.add_error_handler(error_handler)
 
-    # Реєстрація базових команд
+    non_edit_filter = ~filters.UpdateType.EDITED_MESSAGE & ~filters.UpdateType.CHANNEL_POST
+
+    # Core commands
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("invite", invite_command))
     application.add_handler(CommandHandler("invites", invites_list_command))
@@ -140,8 +234,9 @@ def main() -> None:
     application.add_handler(CommandHandler("bugs", bugs_command))
     application.add_handler(CommandHandler("restart", restart_command))
 
-    # Реєстрація команд тривог (тільки якщо ENABLE_ALERTS_PLUGIN=true)
+    # Alerts commands (ONLY if ENABLE_ALERTS_PLUGIN=true)
     if alerts_enabled:
+        application.add_handler(CommandHandler("app", app_command))
         application.add_handler(CommandHandler("alerts", alerts_command))
         application.add_handler(CommandHandler("status", status_command))
         application.add_handler(CommandHandler("check", status_command))
@@ -150,26 +245,24 @@ def main() -> None:
         application.add_handler(CommandHandler("map", map_command))
         application.add_handler(CommandHandler(["history", "istoriya"], alerts_history_command))
         application.add_handler(CommandHandler(["putin", "dox", "dead"], putin_command))
-        application.add_handler(MessageHandler(filters.LOCATION, location_handler))
-        application.add_handler(MessageHandler(filters.Regex(r"^❌ Скасувати$"), cancel_handler))
+        application.add_handler(MessageHandler(filters.LOCATION & non_edit_filter, location_handler))
+        application.add_handler(MessageHandler(filters.Regex(r"^❌ Скасувати$") & non_edit_filter, cancel_handler))
 
-    # Модульний плагін завантаження медіа (вмикається тільки якщо ENABLE_MEDIA_PLUGIN=true)
+    # Media plugin (ONLY if ENABLE_MEDIA_PLUGIN=true)
     if media_enabled:
         from handlers.media import handle_url
         url_pattern = re.compile(r"https?://[^\s]+")
-        application.add_handler(MessageHandler(filters.Regex(url_pattern), handle_url))
+        application.add_handler(MessageHandler(filters.Regex(url_pattern) & non_edit_filter, handle_url))
 
-    # Обробник callback кнопок
     application.add_handler(CallbackQueryHandler(handle_callback_query))
-
-    # Загальний обробник текстових повідомлень (кнопки меню та пошук міста)
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_unknown))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & non_edit_filter, handle_unknown))
 
     application.run_polling(
         allowed_updates=Update.ALL_TYPES,
         bootstrap_retries=10,
         timeout=20,
     )
+
 
 if __name__ == "__main__":
     main()

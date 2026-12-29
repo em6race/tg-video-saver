@@ -6,7 +6,7 @@ import shutil
 import asyncio
 from yt_dlp import YoutubeDL
 
-DOWNLOADS_DIR = "downloads"
+DOWNLOADS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "downloads"))
 COOKIES_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cookies.txt"))
 
 # Telegram Cloud Bot API enforces a 50 MB upload cap for bots
